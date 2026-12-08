@@ -12,16 +12,20 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.work.WorkManager
 import com.topjohnwu.superuser.Shell
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import moe.shizuku.manager.R
 import moe.shizuku.manager.AppConstants
 import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.adb.AdbRoot
 import moe.shizuku.manager.start.StartFailureKind
 import moe.shizuku.manager.service.WatchdogGuard
+import moe.shizuku.manager.start.StartStatus
 import moe.shizuku.manager.start.StartStatusReporter
 import moe.shizuku.manager.start.StartMethodGuard
 import moe.shizuku.manager.start.StartTransport
@@ -42,14 +46,44 @@ import moe.shizuku.manager.start.AdbStartRun
 import moe.shizuku.manager.worker.AdbStartWorker
 import moe.shizuku.manager.utils.BootTimeline
 import moe.shizuku.manager.utils.Diag
+import rikka.shizuku.Shizuku
 
 object ShizukuReceiverStarter {
 
     const val NOTIFICATION_ID = 1447
     private const val CHANNEL_ID = "AdbStartWorker"
 
-    /** Root starts probe a shell and may wait for adbd to come back; never on the caller's thread. */
+    /** Root checks and starts may wait on the root manager or adbd; keep them off the caller. */
     private val rootScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Identifies the Root check whose result may still be dispatched.
+     *
+     * Cancelling only drops this token. A shell call already on [rootScope] may still be waiting
+     * for the root manager, so its eventual result must be discarded rather than dispatched.
+     */
+    private val pendingRootResolution = AtomicReference<Any?>(null)
+
+    /** Whether a Root check is still holding the one-start-at-a-time slot. */
+    internal fun isResolvingRoot(): Boolean = pendingRootResolution.get() != null
+
+    /** Claims the pending Root resolution slot for [token], superseding any earlier check. */
+    internal fun claimRootResolution(token: Any) {
+        pendingRootResolution.set(token)
+    }
+
+    /** Whether [token] still owns the pending Root resolution slot. */
+    internal fun isCurrentRootResolution(token: Any): Boolean =
+        pendingRootResolution.get() === token
+
+    /** Releases the slot only if [token] still owns it. */
+    internal fun releaseRootResolution(token: Any): Boolean =
+        pendingRootResolution.compareAndSet(token, null)
+
+    /** Invalidates a pending Root result after Stop or a replacement start. */
+    internal fun cancelPendingRootResolution() {
+        pendingRootResolution.set(null)
+    }
 
     enum class WorkerState {
         AWAITING_WIFI,
@@ -89,8 +123,16 @@ object ShizukuReceiverStarter {
         userInitiated: Boolean = false,
         @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod(),
         reason: String = "unspecified",
-        replaceInFlight: Boolean = false
+        replaceInFlight: Boolean = false,
+        onFinished: (() -> Unit)? = null
     ) {
+        val finished = AtomicBoolean(false)
+        val finishOnce: () -> Unit = {
+            if (finished.compareAndSet(false, true)) {
+                onFinished?.invoke()
+            }
+        }
+
         // Who asked, written down for every request: a server replaced out of the blue has no
         // other trace of what replaced it.
         Diag.info(
@@ -125,7 +167,7 @@ object ShizukuReceiverStarter {
             binderAlive,
             forceStart,
             userInitiated,
-            startInFlight = inFlightAgeMs != null,
+            startInFlight = inFlightAgeMs != null || isResolvingRoot(),
             userUnlocked = userUnlocked,
             // A USB start has the classic port to reach or it has nothing: the port that is
             // already there is what makes it a locked start rather than one waiting for a cable.
@@ -138,6 +180,7 @@ object ShizukuReceiverStarter {
         when (decision) {
             StartDecision.IGNORE_RUNNING -> {
                 Diag.info(AppConstants.TAG, "Start ignored: the service is already running")
+                finishOnce()
                 return
             }
             StartDecision.JOIN_IN_FLIGHT -> {
@@ -146,6 +189,7 @@ object ShizukuReceiverStarter {
                     "Start requested by $reason joined the one already in flight " +
                         "(${(inFlightAgeMs ?: 0L) / 1000} s old)"
                 )
+                finishOnce()
                 return
             }
             StartDecision.DEFER_UNTIL_UNLOCK -> {
@@ -154,6 +198,7 @@ object ShizukuReceiverStarter {
                     "Start requested by $reason deferred: the user has not unlocked yet and " +
                         "method $startMethod cannot start before that" + BootTimeline.suffix()
                 )
+                finishOnce()
                 return
             }
             StartDecision.START, StartDecision.START_LOCKED -> Unit
@@ -175,26 +220,12 @@ object ShizukuReceiverStarter {
                     userInitiated,
                     startMethod,
                     "$reason (after cancelling the start begun before the unlock)",
-                    replaceInFlight = replaceInFlight
+                    replaceInFlight = replaceInFlight,
+                    onFinished = finishOnce
                 )
             }
             return
         }
-        // A forced start replaces whatever is there, so the binder death on the way is ours,
-        // and the watchdog reads a binder death as a crash unless it is told otherwise: it
-        // would answer a deliberate Restart with a crash notification and a second start
-        // racing this one.
-        //
-        // Marked for any forced start rather than only when this process can still see the
-        // server, because by the time a start request is handled the old server may already
-        // be gone: there is nothing left to ping then, and the death it left behind would go
-        // through unclaimed. The mark carries a deadline, so the worst a forced start with
-        // nothing to replace can do is ignore one genuine death inside the next half minute.
-        if (forceStart) {
-            Diag.info(AppConstants.TAG, "Forced start: the server's death is expected")
-            WatchdogGuard.expectDeath()
-        }
-
         // Root can be gone since the method was chosen (an OTA, root switched off), and a
         // root start with nothing to escalate with does nothing at all so a start that
         // asks for root on a device without it falls back to wireless debugging instead of
@@ -204,7 +235,67 @@ object ShizukuReceiverStarter {
         // Not asked before the unlock: the guard exists to fall back when root has gone, and it
         // answers by spawning a shell. A locked start is made with the method as it is asked for,
         // and [rootStart] says so itself when root is not there, which is the same answer.
-        val method = if (lockedStart) startMethod else StartMethodGuard.resolve(startMethod)
+        // A locked start keeps the original path: it does not probe Root before the unlock. Once
+        // unlocked, resolve the result with the existing platform rule: Wireless from Android 11
+        // onward, and USB before it when the ADB fallback is allowed.
+        if (!lockedStart && startMethod == ShizukuSettings.StartMethod.ROOT) {
+            val resolution = Any()
+            pendingRootResolution.set(resolution)
+            StartStatusReporter.starting()
+            val app = context.applicationContext
+            rootScope.launch {
+                try {
+                    // A root manager prompt can leave this check pending for an arbitrary time. The
+                    // token keeps the request in flight, while IO keeps the caller and UI responsive.
+                    val rootAvailable = StartMethodGuard.isAvailable(startMethod)
+                    withContext(Dispatchers.Main.immediate) {
+                        // Stop, a newer start, or a server that appeared without a forced replacement
+                        // all make this result obsolete. Passing the probe result back to resolve()
+                        // preserves the old call signature without asking the root manager twice.
+                        if (!pendingRootResolution.compareAndSet(resolution, null)) {
+                            return@withContext
+                        }
+                        if (ShizukuSettings.getManuallyStopped() || (!forceStart && Shizuku.pingBinder())) {
+                            if (StartStatusReporter.status.value is StartStatus.Starting) {
+                                StartStatusReporter.clear()
+                            }
+                            return@withContext
+                        }
+                        val method = StartMethodGuard.resolve(startMethod, available = rootAvailable)
+                        dispatchStart(app, method, forceStart, userInitiated, false)
+                    }
+                } finally {
+                    finishOnce()
+                }
+            }
+            return
+        }
+
+        try {
+            cancelPendingRootResolution()
+            val method = if (lockedStart) startMethod else StartMethodGuard.resolve(startMethod)
+            dispatchStart(context, method, forceStart, userInitiated, lockedStart)
+        } finally {
+            finishOnce()
+        }
+    }
+
+    private fun dispatchStart(
+        context: Context,
+        method: Int,
+        forceStart: Boolean,
+        userInitiated: Boolean,
+        lockedStart: Boolean
+    ) {
+        // Arm the watchdog at dispatch so a Root prompt cannot consume the 30-second window.
+        // Mark every forced start, even if the old binder is already gone when the request is
+        // handled. Its death may still be pending and could trigger a crash notice and a competing
+        // restart. If there was no server to replace, the mark can suppress at most one real death
+        // in that window.
+        if (forceStart) {
+            Diag.info(AppConstants.TAG, "Forced start: the server's death is expected")
+            WatchdogGuard.expectDeath()
+        }
 
         StartStatusReporter.starting()
 

@@ -79,7 +79,7 @@ class BootCompleteReceiver : BroadcastReceiver() {
 
         // The receiver is enabled by either start on boot or ADB without Developer options,
         // so its presence says nothing about this setting; ask the setting itself.
-        if (ShizukuSettings.getStartOnBoot(context)) ShizukuReceiverStarter.start(context, reason = "boot")
+        val pendingResult = if (ShizukuSettings.getStartOnBoot(context)) goAsync() else null
         if (ShizukuSettings.getWatchdog()) WatchdogService.start(context)
         // A backstop for the unlock hook: a process woken before the unlock may have missed it.
         // Starting a watch that is already running only delivers it another start command.
@@ -89,6 +89,13 @@ class BootCompleteReceiver : BroadcastReceiver() {
         // or the first process death after a restart is the one nothing comes back from. The
         // call checks the setting itself, so it is safe to make either way.
         WatchdogAlarmReceiver.schedule(context)
+        if (pendingResult != null) {
+            ShizukuReceiverStarter.start(
+                context,
+                reason = "boot",
+                onFinished = { pendingResult.finish() }
+            )
+        }
     }
 
     private companion object {

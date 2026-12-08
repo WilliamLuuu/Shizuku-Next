@@ -21,10 +21,12 @@ class ManualStartReceiver : AuthenticatedReceiver() {
         // It does replace a start already in flight. A stuck boot or watchdog attempt used to
         // swallow every later intent by being joined, and only a tap in the app could replace it;
         // a deliberate start from an automation has the same reason to try again.
+        val pendingResult = goAsync()
         ShizukuReceiverStarter.start(
             context,
             reason = "manual-start",
-            replaceInFlight = true
+            replaceInFlight = true,
+            onFinished = { pendingResult.finish() }
         )
     }
 }

@@ -1,5 +1,7 @@
 package moe.shizuku.manager.start
 
+import moe.shizuku.manager.ShizukuSettings
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,5 +13,13 @@ class StartMethodGuardTest {
     fun `wireless debugging starts at Android 11`() {
         assertFalse(StartMethodGuard.supportsWirelessDebugging(29))
         assertTrue(StartMethodGuard.supportsWirelessDebugging(30))
+    }
+
+    @Test
+    fun `resolve reuses a background root probe result`() {
+        assertEquals(
+            ShizukuSettings.StartMethod.ROOT,
+            StartMethodGuard.resolve(ShizukuSettings.StartMethod.ROOT, available = true)
+        )
     }
 }

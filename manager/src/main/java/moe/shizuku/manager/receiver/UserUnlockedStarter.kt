@@ -55,7 +55,7 @@ object UserUnlockedStarter {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != Intent.ACTION_USER_UNLOCKED) return
-                finish(app)
+                finish(app, goAsync())
             }
         }
         registered = receiver
@@ -69,14 +69,23 @@ object UserUnlockedStarter {
     }
 
     @Synchronized
-    private fun finish(context: Context) {
-        val receiver = registered ?: return
+    private fun finish(
+        context: Context,
+        pendingResult: BroadcastReceiver.PendingResult? = null
+    ) {
+        val receiver = registered ?: run {
+            pendingResult?.finish()
+            return
+        }
         registered = null
         runCatching { context.unregisterReceiver(receiver) }
-        onUnlocked(context)
+        onUnlocked(context, pendingResult)
     }
 
-    private fun onUnlocked(context: Context) {
+    private fun onUnlocked(
+        context: Context,
+        pendingResult: BroadcastReceiver.PendingResult? = null
+    ) {
         Diag.info(TAG, "User unlocked${BootTimeline.suffix()}")
 
         // Anything that may start a server reaches WorkManager, which the system could not set up
@@ -84,16 +93,23 @@ object UserUnlockedStarter {
         context.ensureWorkManager()
 
         val startOnBoot = ShizukuSettings.getStartOnBoot(context)
-        when (decideStartNow(true, startOnBoot, ShizukuSettings.getManuallyStopped())) {
+        val startDecision = decideStartNow(true, startOnBoot, ShizukuSettings.getManuallyStopped())
+        when (startDecision) {
             StartNowDecision.START ->
-                ShizukuReceiverStarter.start(context, reason = "user-unlocked")
+                ShizukuReceiverStarter.start(
+                    context,
+                    reason = "user-unlocked",
+                    onFinished = { pendingResult?.finish() }
+                )
 
-            StartNowDecision.SKIP_STOPPED ->
+            StartNowDecision.SKIP_STOPPED -> {
                 Diag.debug(TAG, "Start at unlock skipped: the service was stopped deliberately")
+                pendingResult?.finish()
+            }
 
             StartNowDecision.SKIP_NOT_WANTED,
             StartNowDecision.DEFER_UNTIL_UNLOCK,
-            StartNowDecision.START_LOCKED -> Unit
+            StartNowDecision.START_LOCKED -> pendingResult?.finish()
         }
 
         // A start the foreground service began before the unlock is the better start while it is

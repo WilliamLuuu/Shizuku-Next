@@ -70,9 +70,27 @@ object EnvironmentUtils {
         ShizukuSettings.getForceWirelessDebugging()
     )
 
-    /** When root was last asked for, -1 before it ever was. See [isRooted]. */
-    @Volatile
-    private var lastRootProbeAt = -1L
+    /**
+     * When the most recent failed root probe completed, or -1 when there is no negative result.
+     *
+     * A positive result needs no timestamp because libsu's cached Root shell answers it for the
+     * life of the process. A negative result is remembered so widgets and start requests do not
+     * each ask a root manager that already refused them.
+     */
+    private var lastNegativeRootProbeAt = -1L
+
+    /**
+     * Serializes the whole probe rather than only the timestamp fields.
+     *
+     * [Shell.getShell] can wait for a root manager prompt, and libsu keeps the shell it returns
+     * for the life of the process. Concurrent callers must wait for one probe to finish and
+     * observe either its cached Root shell or its completed negative result. Otherwise they can
+     * miss the same stale timestamp and separately decide that Root is unavailable.
+     *
+     * The lock does not move the probe off the caller's thread. Every current product path calls
+     * this from IO, including Home, Settings, Shell, Wi-Fi control, and ADB port persistence.
+     */
+    private val rootProbeLock = Any()
 
     /**
      * How long a "not root" answer stands before the question is asked again.
@@ -96,18 +114,24 @@ object EnvironmentUtils {
      * never offered again and the watchdog kept restarting over wireless, which is the whole of
      * the bug. A cached shell that is not root is therefore dropped before the question is asked
      * again, at most once per [ROOT_REPROBE_MS].
+     *
+     * The negative cooldown is recorded only after the probe returns. A concurrent caller must
+     * not mistake a shell still waiting on the root manager for a completed "not root" answer.
      */
-    fun isRooted(): Boolean {
+    fun isRooted(): Boolean = synchronized(rootProbeLock) {
         val cached = Shell.getCachedShell()
-        if (cached != null && cached.isRoot) return true
+        if (cached != null && cached.isRoot) return@synchronized true
 
         val now = SystemClock.elapsedRealtime()
-        if (lastRootProbeAt >= 0 && now - lastRootProbeAt < ROOT_REPROBE_MS) return false
-        lastRootProbeAt = now
+        if (lastNegativeRootProbeAt >= 0 && now - lastNegativeRootProbeAt < ROOT_REPROBE_MS) {
+            return@synchronized false
+        }
 
         // Closed so the build below asks the root manager rather than reusing a plain shell.
         if (cached != null) runCatching { cached.close() }
-        return runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+        val rooted = runCatching { Shell.getShell().isRoot }.getOrDefault(false)
+        lastNegativeRootProbeAt = if (rooted) -1L else SystemClock.elapsedRealtime()
+        rooted
     }
 
     /**

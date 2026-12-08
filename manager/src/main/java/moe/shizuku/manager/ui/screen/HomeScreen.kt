@@ -97,7 +97,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.shizuku.manager.Helps
 import moe.shizuku.manager.Manifest
@@ -124,6 +129,7 @@ import moe.shizuku.manager.start.needsLocalHotspotPermissionFor
 import moe.shizuku.manager.start.needsLocalNetworkPermissionFor
 import moe.shizuku.manager.start.openAppSettings
 import moe.shizuku.manager.start.openAdbPortAndStart
+import moe.shizuku.manager.start.clearStartingStatus
 import moe.shizuku.manager.start.stopShizuku
 import moe.shizuku.manager.start.StartMethodGuard
 import moe.shizuku.manager.start.startMethodLabelRes
@@ -155,6 +161,91 @@ private enum class HomeStartAction(val reason: String) {
     WIRELESS("home-wireless"),
     OPEN_ADB_PORT("open-adb-port"),
     PAIR_WIRELESS("home-pair-wireless")
+}
+
+private data class PendingHomePermissionRequest(
+    val token: Any,
+    val action: HomeStartAction,
+    @ShizukuSettings.StartMethod val method: Int,
+    val permissions: List<String>
+)
+
+/**
+ * Process-scoped Root pre-resolution for Home starts.
+ *
+ * Keeping the probe off the composable scope ensures a configuration change while the root
+ * manager prompt is open neither drops the start nor loses the follow-up permission request,
+ * while sharing [ShizukuReceiverStarter]'s resolution token lets Stop or a newer start cancel it.
+ */
+private object HomeStartCoordinator {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _pendingPermission = MutableStateFlow<PendingHomePermissionRequest?>(null)
+    val pendingPermission = _pendingPermission.asStateFlow()
+
+    fun consumePendingPermission(request: PendingHomePermissionRequest): Boolean {
+        _pendingPermission.compareAndSet(request, null)
+        return ShizukuReceiverStarter.releaseRootResolution(request.token)
+    }
+
+    fun resolveRootStart(
+        context: Context,
+        @ShizukuSettings.StartMethod method: Int,
+        action: HomeStartAction
+    ) {
+        val app = context.applicationContext
+        val token = Any()
+        _pendingPermission.value = null
+        ShizukuSettings.setManuallyStopped(false)
+        ShizukuReceiverStarter.claimRootResolution(token)
+        StartStatusReporter.starting()
+        scope.launch {
+            val hasRootShell = runCatching { EnvironmentUtils.isRooted() }.getOrDefault(false)
+            val available = hasRootShell || AdbRoot.isSupported()
+            val resolved = StartMethodGuard.resolve(method, available = available)
+            val usesAdbRootFallback =
+                resolved == ShizukuSettings.StartMethod.ROOT &&
+                    !hasRootShell &&
+                    AdbRoot.isSupported()
+            withContext(Dispatchers.Main.immediate) {
+                if (!ShizukuReceiverStarter.isCurrentRootResolution(token)) {
+                    return@withContext
+                }
+                if (ShizukuSettings.getManuallyStopped()) {
+                    if (ShizukuReceiverStarter.releaseRootResolution(token) &&
+                        StartStatusReporter.status.value is StartStatus.Starting
+                    ) {
+                        StartStatusReporter.clear()
+                    }
+                    return@withContext
+                }
+                val missing = listOfNotNull(
+                    localNetworkPermission()?.takeIf {
+                        app.needsLocalNetworkPermissionFor(resolved, usesAdbRootFallback)
+                    },
+                    localHotspotPermission()?.takeIf { app.needsLocalHotspotPermissionFor(resolved) }
+                ).distinct()
+                if (missing.isEmpty()) {
+                    if (!ShizukuReceiverStarter.releaseRootResolution(token)) {
+                        return@withContext
+                    }
+                    ShizukuReceiverStarter.start(
+                        app,
+                        forceStart = action == HomeStartAction.RESTART,
+                        userInitiated = true,
+                        startMethod = resolved,
+                        reason = action.reason
+                    )
+                } else {
+                    _pendingPermission.value = PendingHomePermissionRequest(
+                        token = token,
+                        action = action,
+                        method = resolved,
+                        permissions = missing
+                    )
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -314,6 +405,7 @@ fun HomeScreen(bottomPadding: Dp) {
             // The dialog will never come back, so the start would fail at discovery or at the
             // hotspot with nothing to explain it: say where the switch is and open it, rather
             // than burning the start on a permission the user cannot grant from here.
+            clearStartingStatus()
             Toast.makeText(
                 context,
                 context.getString(R.string.permissions_open_settings_hint),
@@ -327,12 +419,25 @@ fun HomeScreen(bottomPadding: Dp) {
         performStart(action, pendingStartMethod)
     }
 
+    val pendingRootPermission by HomeStartCoordinator.pendingPermission.collectAsState()
+    LaunchedEffect(pendingRootPermission) {
+        val request = pendingRootPermission ?: return@LaunchedEffect
+        if (!HomeStartCoordinator.consumePendingPermission(request)) return@LaunchedEffect
+        pendingStartAction = request.action
+        pendingStartMethod = request.method
+        startPermissionLauncher.launch(request.permissions.toTypedArray())
+    }
+
     fun startWithRequiredPermissions(
         @ShizukuSettings.StartMethod method: Int,
-        action: HomeStartAction
+        action: HomeStartAction,
+        usesAdbRootFallback: Boolean = false
     ) {
+        ShizukuReceiverStarter.cancelPendingRootResolution()
         val missing = listOfNotNull(
-            localNetworkPermission()?.takeIf { context.needsLocalNetworkPermissionFor(method) },
+            localNetworkPermission()?.takeIf {
+                context.needsLocalNetworkPermissionFor(method, usesAdbRootFallback)
+            },
             localHotspotPermission()?.takeIf { context.needsLocalHotspotPermissionFor(method) }
         ).distinct()
         if (missing.isEmpty()) {
@@ -347,10 +452,7 @@ fun HomeScreen(bottomPadding: Dp) {
     fun startFromHome(@ShizukuSettings.StartMethod method: Int, action: HomeStartAction) {
         if (method == ShizukuSettings.StartMethod.ROOT && StartMethodGuard.allowsAdbFallback()) {
             // Root can resolve to ADB. Ask for permissions for the actual transport before starting.
-            scope.launch {
-                val resolved = withContext(Dispatchers.IO) { StartMethodGuard.resolve(method) }
-                startWithRequiredPermissions(resolved, action)
-            }
+            HomeStartCoordinator.resolveRootStart(context, method, action)
         } else {
             startWithRequiredPermissions(method, action)
         }

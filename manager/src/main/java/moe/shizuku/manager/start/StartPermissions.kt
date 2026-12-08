@@ -45,14 +45,20 @@ fun Context.hasPermission(permission: String): Boolean =
 /**
  * Whether a start over [method] is going to need local-network discovery and so the
  * permission above. A wireless start discovers the TLS port; a USB start only needs that
- * discovery when the classic port is closed and it has to borrow a connection to open it.
+ * discovery when the classic port is closed and it has to borrow a connection to open it,
+ * and a Root start falling back to `adb root` needs the same when the classic port is closed.
  */
-fun Context.needsLocalNetworkPermissionFor(@ShizukuSettings.StartMethod method: Int): Boolean {
+fun Context.needsLocalNetworkPermissionFor(
+    @ShizukuSettings.StartMethod method: Int,
+    usesAdbRootFallback: Boolean = false
+): Boolean {
     val permission = localNetworkPermission() ?: return false
     if (hasPermission(permission)) return false
     return method == ShizukuSettings.StartMethod.WIRELESS ||
         method == ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK ||
-        (method == ShizukuSettings.StartMethod.USB && EnvironmentUtils.getAdbTcpPort() <= 0)
+        ((method == ShizukuSettings.StartMethod.USB ||
+            (method == ShizukuSettings.StartMethod.ROOT && usesAdbRootFallback)) &&
+            EnvironmentUtils.getAdbTcpPort() <= 0)
 }
 
 /**

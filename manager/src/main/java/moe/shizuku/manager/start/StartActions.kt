@@ -53,9 +53,11 @@ fun stopShizuku(context: Context): Boolean {
  * Ends the progress a start put on the screen.
  *
  * Every route that calls a start off needs this: no worker is left to report an end, and
- * while the screen still shows a start in flight, Start stays unusable.
+ * while the screen still shows a start in flight, Start stays unusable. A Root check that has
+ * not finished is disabled here as well, so its result cannot start the service afterward.
  */
 fun clearStartingStatus() {
+    ShizukuReceiverStarter.cancelPendingRootResolution()
     if (StartStatusReporter.status.value is StartStatus.Starting) {
         StartStatusReporter.clear()
     }
@@ -64,6 +66,7 @@ fun clearStartingStatus() {
 suspend fun openAdbPortAndStart(context: Context) {
     StartStatusReporter.starting()
 
+    ShizukuReceiverStarter.cancelPendingRootResolution()
     val result = runCatching {
         AdbStarter.openTcpPort(context, ShizukuSettings.getTcpPort())
     }
