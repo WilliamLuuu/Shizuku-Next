@@ -6,6 +6,7 @@ import android.content.Intent
 import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.ktx.isUserUnlockedCompat
 import moe.shizuku.manager.service.HidingWatchService
+import moe.shizuku.manager.service.LockedBootStartService
 import moe.shizuku.manager.service.RingerLockService
 import moe.shizuku.manager.service.WatchdogService
 import moe.shizuku.manager.start.reapplyAdbWithoutDeveloperOptionsIfEnabled
@@ -90,7 +91,7 @@ class BootCompleteReceiver : BroadcastReceiver() {
         // call checks the setting itself, so it is safe to make either way.
         WatchdogAlarmReceiver.schedule(context)
         if (pendingResult != null) {
-            ShizukuReceiverStarter.start(
+            LockedBootStartService.requestBootStart(
                 context,
                 reason = "boot",
                 onFinished = { pendingResult.finish() }

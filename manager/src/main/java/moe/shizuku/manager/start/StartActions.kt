@@ -25,28 +25,43 @@ import rikka.shizuku.Shizuku
 /**
  * Stops the server the way the app's own stop button does.
  *
- * The stop is marked as deliberate before the server goes, because the watchdog's whole job is to
- * bring a server back and an intentional stop is the one case where it must not. Whatever was
- * queued to start it is dropped for the same reason: a start sitting in WorkManager would undo
- * this a moment later.
- *
  * Here rather than only in the broadcast receiver that used to hold it, so a tile or a widget can
  * stop the service by the same rules instead of a second copy of them.
  *
  * @return whether the server is gone, or never was there.
  */
 fun stopShizuku(context: Context): Boolean {
-    ShizukuSettings.setManuallyStopped(true)
-    WorkManager.getInstance(context).cancelUniqueWork(AdbStartWorker.UNIQUE_WORK_NAME)
-    // And the start the foreground service began before the unlock, if it is still going.
-    LockedBootStartService.cancelRun("stopped by the user") {}
-
-    clearStartingStatus()
+    cancelStart(context, "stopped by the user")
 
     if (!ShizukuStateMachine.isRunning()) return true
 
     ShizukuStateMachine.set(ShizukuStateMachine.State.STOPPING)
     return runCatching { Shizuku.exit() }.isSuccess
+}
+
+/**
+ * Shares the cancellation rules for the Stop button and the notification's Cancel action.
+ *
+ * Mark the stop as deliberate before the server goes so the watchdog leaves it stopped. A start
+ * sitting in WorkManager would undo the stop a moment later, and the progress it showed has to
+ * end with it. The foreground service can begin a separate attempt before the first unlock.
+ * Cancel both paths and discard the pending handoff under the service's lock.
+ */
+internal fun cancelStart(context: Context, reason: String, dismiss: () -> Unit = {}) {
+    LockedBootStartService.cancelRun(reason, onCancel = {
+        ShizukuSettings.setManuallyStopped(true)
+        cancelQueuedAdbStart(context)
+        clearStartingStatus()
+        dismiss()
+    })
+}
+
+/**
+ * Cancels queued work on a best-effort basis. WorkManager may be unavailable before the first
+ * unlock, and a stop the user asked for must still happen when there is none.
+ */
+internal fun cancelQueuedAdbStart(context: Context) {
+    runCatching { WorkManager.getInstance(context).cancelUniqueWork(AdbStartWorker.UNIQUE_WORK_NAME) }
 }
 
 /**

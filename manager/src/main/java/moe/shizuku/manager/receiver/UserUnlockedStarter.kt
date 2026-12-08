@@ -11,6 +11,7 @@ import moe.shizuku.manager.manage.RingerLock
 import moe.shizuku.manager.ktx.isUserUnlockedCompat
 import moe.shizuku.manager.ktx.registerNotExportedReceiver
 import moe.shizuku.manager.service.HidingWatchService
+import moe.shizuku.manager.service.LockedBootStartHandoff.UnlockResult
 import moe.shizuku.manager.service.LockedBootStartService
 import moe.shizuku.manager.service.RingerLockService
 import moe.shizuku.manager.service.WatchdogService
@@ -93,10 +94,9 @@ object UserUnlockedStarter {
         context.ensureWorkManager()
 
         val startOnBoot = ShizukuSettings.getStartOnBoot(context)
-        val startDecision = decideStartNow(true, startOnBoot, ShizukuSettings.getManuallyStopped())
-        when (startDecision) {
+        val bootStartResult = when (decideStartNow(true, startOnBoot, ShizukuSettings.getManuallyStopped())) {
             StartNowDecision.START ->
-                ShizukuReceiverStarter.start(
+                LockedBootStartService.requestBootStart(
                     context,
                     reason = "user-unlocked",
                     onFinished = { pendingResult?.finish() }
@@ -105,16 +105,22 @@ object UserUnlockedStarter {
             StartNowDecision.SKIP_STOPPED -> {
                 Diag.debug(TAG, "Start at unlock skipped: the service was stopped deliberately")
                 pendingResult?.finish()
+                UnlockResult.HANDLED
             }
 
             StartNowDecision.SKIP_NOT_WANTED,
             StartNowDecision.DEFER_UNTIL_UNLOCK,
-            StartNowDecision.START_LOCKED -> pendingResult?.finish()
+            StartNowDecision.START_LOCKED -> {
+                pendingResult?.finish()
+                UnlockResult.HANDLED
+            }
         }
 
         // A start the foreground service began before the unlock is the better start while it is
         // making progress, and the request above has joined it. When it is not, it is replaced.
-        watchLockedRun(context, SystemClock.elapsedRealtime())
+        if (bootStartResult != UnlockResult.HANDLED) {
+            watchLockedRun(context, SystemClock.elapsedRealtime())
+        }
 
         // The watchdog put a restart off until now ("Restart deferred until the user is unlocked").
         // Starting it again re-runs its probe, which joins the start above if there is one.
@@ -163,7 +169,7 @@ object UserUnlockedStarter {
                                 BootTimeline.suffix()
                         )
                         LockedBootStartService.cancelRun("it did not reach STARTING in time") {
-                            ShizukuReceiverStarter.start(context, reason = "locked-start-stalled")
+                            LockedBootStartService.requestBootStart(context, reason = "locked-start-stalled")
                         }
                         return@launch
                     }

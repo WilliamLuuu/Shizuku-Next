@@ -5,8 +5,7 @@ import android.content.Context
 import android.content.Intent
 import moe.shizuku.manager.AppConstants
 import moe.shizuku.manager.ShizukuSettings
-import moe.shizuku.manager.service.LockedBootStartService
-import moe.shizuku.manager.worker.AdbStartWorker
+import moe.shizuku.manager.start.cancelQueuedAdbStart
 
 class NotifAttemptReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -16,11 +15,20 @@ class NotifAttemptReceiver : BroadcastReceiver() {
             ShizukuSettings.getStartMethod()
         )
 
-        // User-initiated ("Retry now") never wait for Wi-Fi. It replaces the start in flight, and
-        // one the foreground service began before the unlock is not queued work for the enqueue
-        // to replace: it is cancelled first, and the new one queued once it has really ended.
-        LockedBootStartService.cancelRun("attempt now from the notification") {
-            AdbStartWorker.enqueue(context, startMethod = startMethod, immediate = true)
-        }
+        // "Retry now" skips the background Wi-Fi wait. If this method still needs Wi-Fi, the
+        // shared starter can report that immediately. Before queueing a replacement it cancels
+        // any foreground attempt begun before the first unlock and waits for it to finish.
+        // Drop any previously queued WorkManager start first so a rejected immediate retry
+        // (for example, wireless without Wi-Fi) cannot later fire silently when Wi-Fi returns.
+        cancelQueuedAdbStart(context)
+        val pendingResult = goAsync()
+        ShizukuReceiverStarter.start(
+            context,
+            userInitiated = true,
+            startMethod = startMethod,
+            reason = "notification-retry",
+            tryPreferredNoWifi = startMethod == ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK,
+            onFinished = { pendingResult.finish() }
+        )
     }
 }
