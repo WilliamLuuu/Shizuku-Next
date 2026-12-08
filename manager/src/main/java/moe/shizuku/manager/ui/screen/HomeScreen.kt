@@ -138,6 +138,7 @@ import moe.shizuku.manager.ui.component.AutoSizeText
 import moe.shizuku.manager.ui.component.ExpressiveCard
 import moe.shizuku.manager.ui.component.SegmentedColumn
 import moe.shizuku.manager.ui.theme.LocalAmoledTheme
+import moe.shizuku.manager.ui.theme.LocalWatch
 import moe.shizuku.manager.ui.component.SegmentedListItem
 import moe.shizuku.manager.ui.component.UpdateNotesDialog
 import moe.shizuku.manager.ui.component.stripHtmlTags
@@ -1516,8 +1517,10 @@ private fun StatusFact(fact: StatusFactEntry, modifier: Modifier = Modifier) {
 /**
  * The three debugging switches, as three buttons under the server's own.
  *
- * Two lines each, with the break after the first word. The label shrinks to keep those
- * lines whole instead of adding a third line made of a stray "s" or the end of a word.
+ * USB debugging stays on one line because its translation already wraps cleanly in the
+ * narrow button. The other labels use two lines, with the break after the first word. Their
+ * font shrinks to keep those lines whole instead of adding a third line made of a stray "s"
+ * or the end of a word.
  */
 @Composable
 private fun DebuggingActionButtons(
@@ -1544,6 +1547,7 @@ private fun DebuggingActionButtons(
             icon = Icons.Rounded.Usb,
             label = stringResource(R.string.home_switch_usb),
             on = usbDebugging,
+            labelMaxLines = 1,
             onClick = onUsbDebugging
         )
         if (wirelessSupported) {
@@ -1562,6 +1566,7 @@ private fun RowScope.DebuggingButton(
     icon: ImageVector,
     label: String,
     on: Boolean,
+    labelMaxLines: Int = 2,
     onClick: () -> Unit
 ) {
     Button(
@@ -1605,15 +1610,19 @@ private fun RowScope.DebuggingButton(
                 modifier = Modifier.size(18.dp)
             )
             Spacer(Modifier.width(6.dp))
+            val effectiveMaxLines = if (LocalWatch.current) 2 else labelMaxLines
             AutoSizeText(
-                // The break goes after the first word rather than into the string: a
-                // translation keeps its own words, and the font shrinks only if one of
-                // those words still does not fit on its line.
-                text = label.replaceFirst(' ', '\n'),
-                // Both lines sit centred under each other, and the group is centred in the
+                // A one-line label flattens any newline a translation already contains. A
+                // two-line break goes after the first word rather than into the string, so a
+                // translation keeps its own words and the font shrinks only if one of those
+                // words still does not fit on its line.
+                text = if (effectiveMaxLines == 1) label.replace('\n', ' ').trim()
+                else label.replaceFirst(' ', '\n'),
+                // The lines sit centred under each other, and the group is centred in the
                 // button by the row above.
+                modifier = Modifier.weight(1f, fill = false),
                 textAlign = TextAlign.Center,
-                maxLines = 2,
+                maxLines = effectiveMaxLines,
                 fillWidth = false
             )
         }
