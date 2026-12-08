@@ -58,7 +58,6 @@ import androidx.compose.material.icons.rounded.Wifi
 import moe.shizuku.manager.ui.component.AppAlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -130,6 +129,7 @@ import moe.shizuku.manager.start.openAdbPortAndStart
 import moe.shizuku.manager.start.clearStartingStatus
 import moe.shizuku.manager.start.stopShizuku
 import moe.shizuku.manager.start.StartMethodGuard
+import moe.shizuku.manager.start.AdbStartRun
 import moe.shizuku.manager.start.startMethodLabelRes
 import moe.shizuku.manager.starter.Starter
 import moe.shizuku.manager.ui.component.AutoSizeText
@@ -516,10 +516,12 @@ fun HomeScreen(
         // for force dark as well, and up for a list that a mode has been switched off around.
         // Only hiding that is armed and live makes the warning under it true.
         hidingActive = HidingWatchService.isRunning() && Hiding.isActive()
-        // A start that is already running has nothing left to report; without this a
-        // "starting" state from a path that finishes elsewhere would stick.
+        // Clear stale progress for a start that finished elsewhere. A restart can still be
+        // pending or have failed while the previous server is running.
         if (running) {
-            StartStatusReporter.clear()
+            if (startStatus is StartStatus.Starting && !AdbStartRun.startInProgress()) {
+                StartStatusReporter.clear()
+            }
         } else {
             // The other state with nothing left to report: a failure whose cause was dealt with
             // while the app was away. This screen refreshes when it comes back into view, which is
@@ -991,8 +993,6 @@ fun HomeScreen(
                     // dialog only slowed it down. The shared stop also cancels a start that
                     // is still queued, which a bare Shizuku.exit() cannot reach.
                     onStop = { stopShizuku(context) },
-                    // A bounce: forceStart replaces the running server instead of
-                    // being ignored as "already running".
                     onRestart = {
                         startFromHome(nextMethod, HomeStartAction.RESTART)
                     }
@@ -1001,8 +1001,7 @@ fun HomeScreen(
             item {
                 // The three debugging switches, under the server's own, because they are what
                 // starting needs and what a person turns off when they are done. Blue is on and
-                // the quiet surface is off, the same blue the Restart button uses for "this does
-                // something": no new colour role. The icons name each switch without colour.
+                // the quiet surface is off. The icons name each switch without colour.
                 DebuggingActionButtons(
                     devOptions = devOptions,
                     usbDebugging = usbDebugging,
@@ -1675,10 +1674,8 @@ private fun RowScope.DebuggingButton(
         onClick = onClick,
         shape = RoundedCornerShape(24.dp),
         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-        // The theme's own roles rather than a fixed blue: with dynamic colour on, "on" is the
-        // wallpaper's accent, and with it off it is the brand seed - the same pair the rest of the
-        // screen is drawn in. Restart keeps its blue on purpose, because it is an action and not a
-        // state, and a state that changes colour with the wallpaper would stop being recognisable.
+        // Dynamic colour uses the wallpaper accent for the enabled state. Otherwise it uses the
+        // brand seed, like the rest of the screen.
         colors = ButtonDefaults.buttonColors(
             containerColor = if (on) MaterialTheme.colorScheme.primary
             else MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -1750,17 +1747,9 @@ private fun ButtonIconLabel(
     }
 }
 
-private val RestartBlue = Color(0xFF2563EB)
-
 /**
- * Start, Stop and Restart below the status card, all always visible. An action that
- * doesn't apply right now is disabled rather than hidden, so the row never shifts.
- * A start in flight shows as progress inside Start, where the eye already is.
- *
- * The row is a set of equals: the pill shape and a minimum height are set here rather than
- * left to the button default, because a longer translation wraps and the default shape turns
- * into a rounded rectangle while its one-line neighbours stay pills. The button grows when
- * the label needs more room, so the translation is not cut off.
+ * Start and Stop share a button. A separate Restart button stays in place as the service changes
+ * state and becomes available when the service is running.
  */
 @Composable
 private fun ServerActionButtons(
@@ -1772,10 +1761,17 @@ private fun ServerActionButtons(
     onStop: () -> Unit,
     onRestart: () -> Unit
 ) {
-    // The minimum keeps the row compact when the labels fit and lets a wrapped translation
-    // grow the button when it does not. The smaller horizontal padding leaves long words more
-    // width before they have to break.
+    // Pill shapes stay consistent when a long translation wraps. The minimum height lets the
+    // button grow without clipping its label, and the small padding leaves room for long words.
     val buttonPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+    // The Stop action must stay available while a start is in flight so a stuck start can be cancelled.
+    val serviceActive = running || starting
+    val (primaryAction, primaryIcon, primaryLabel) = when {
+        serviceActive -> Triple(onStop, Icons.Rounded.Stop, R.string.action_stop)
+        // This route needs a trusted ADB key before it can start.
+        pairing -> Triple(onPair, Icons.Rounded.Link, R.string.action_pair)
+        else -> Triple(onStart, Icons.Rounded.PlayArrow, R.string.action_start)
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1785,72 +1781,32 @@ private fun ServerActionButtons(
             modifier = Modifier
                 .weight(1f)
                 .heightIn(min = 56.dp),
-            enabled = !running && !starting,
-            onClick = if (pairing) onPair else onStart,
+            onClick = primaryAction,
             shape = CircleShape,
-            contentPadding = buttonPadding
-        ) {
-            if (starting) {
-                // The morphing loader rather than a ring: it is the shape Material 3
-                // gives an action that is running, and it is legible at button size.
-                LoadingIndicator(
-                    modifier = Modifier.size(22.dp),
-                    // The button is disabled while starting, so pick a colour that
-                    // still reads against the disabled container.
-                    color = MaterialTheme.colorScheme.primary
-                )
-            } else if (pairing) {
-                // Nothing can start before the device trusts this app's key, so the one
-                // action the row can offer is the pairing.
-                ButtonIconLabel(
-                    icon = Icons.Rounded.Link,
-                    label = stringResource(R.string.action_pair)
+            contentPadding = buttonPadding,
+            colors = if (serviceActive) {
+                ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
                 )
             } else {
-                ButtonIconLabel(
-                    icon = Icons.Rounded.PlayArrow,
-                    label = stringResource(R.string.action_start)
-                )
+                ButtonDefaults.buttonColors()
             }
-        }
-
-        // Red: stopping is the destructive one, and the theme's error role stays red
-        // whatever the seed colour is. Enabled while a start is in flight as well: that is
-        // precisely when a start that hangs has to be called off.
-        Button(
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 56.dp),
-            enabled = running || starting,
-            onClick = onStop,
-            shape = CircleShape,
-            contentPadding = buttonPadding,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.error,
-                contentColor = MaterialTheme.colorScheme.onError
-            )
         ) {
             ButtonIconLabel(
-                icon = Icons.Rounded.Stop,
-                label = stringResource(R.string.action_stop)
+                icon = primaryIcon,
+                label = stringResource(primaryLabel)
             )
         }
 
-        // Blue on purpose: Material 3 has no blue role and the palette is seeded from
-        // the wallpaper or the brand colour, so a role here would come out indigo or
-        // teal depending on the theme.
         Button(
             modifier = Modifier
                 .weight(1f)
                 .heightIn(min = 56.dp),
-            enabled = running,
+            enabled = running && !starting,
             onClick = onRestart,
             shape = CircleShape,
-            contentPadding = buttonPadding,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = RestartBlue,
-                contentColor = Color.White
-            )
+            contentPadding = buttonPadding
         ) {
             ButtonIconLabel(
                 icon = Icons.Rounded.Refresh,
