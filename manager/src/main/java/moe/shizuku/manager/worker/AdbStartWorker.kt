@@ -164,13 +164,16 @@ class AdbStartWorker(context: Context, params: WorkerParameters) :
             // reach the port: a wireless start needs one to find the TLS port over mDNS,
             // while a classic port that TCP mode keeps open needs nothing, and a start
             // that has one would sit on this constraint forever on a device with no Wi-Fi.
+            // A USB start with no recorded classic port still needs the wireless attempt
+            // that opens the port, so only the already-configured USB path skips the wait.
             // `immediate` (a start the user asked for) skips the wait either way: they get
             // an answer now instead of a job that sits there.
-            val needsNetwork = StartTransport.wifiRequired(
-                EnvironmentUtils.getAdbTcpPort(),
-                ShizukuSettings.getTcpMode(),
-                ShizukuSettings.getForceWirelessDebugging()
-            )
+            val needsNetwork = (startMethod != ShizukuSettings.StartMethod.USB ||
+                EnvironmentUtils.getAdbTcpPort() <= 0) && StartTransport.wifiRequired(
+                    EnvironmentUtils.getAdbTcpPort(),
+                    ShizukuSettings.getTcpMode(),
+                    ShizukuSettings.getForceWirelessDebugging()
+                )
             if (needsNetwork && !immediate)
                 cb.setRequiredNetworkType(NetworkType.UNMETERED)
             val constraints = cb.build()
