@@ -1,6 +1,7 @@
 package moe.shizuku.manager.module
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -97,5 +98,128 @@ class ModuleCatalogTest {
         val url = "https://example.com/module.prop"
 
         assertEquals(listOf(url), ModuleCatalog.candidateUrls(url))
+    }
+
+    @Test
+    fun `reviewed dsh Go release replaces the directory date version and download together`() {
+        val repository = "ccch1mneyyy/dsh-Go"
+        val downloads = "https://github.com/$repository/releases/download"
+        val snapshot = ModuleRepo(
+            fullName = repository,
+            updatedAt = "2026-12-05T11:12:07Z",
+            release = ModuleRepo.RepoRelease(
+                tag = "v1.6.1",
+                publishedAt = "2026-12-01T02:23:37Z",
+                apkUrl = "$downloads/v1.6.1/dsh-go-1.6.1-arm64.apk",
+            )
+        )
+        val official = ModuleCatalog.decodeAppRelease(
+            """
+            [
+              {
+                "tag_name": "source-only",
+                "name": null,
+                "published_at": "2026-12-06T08:00:00Z",
+                "assets": [{
+                  "name": "source.zip",
+                  "browser_download_url": "$downloads/source-only/source.zip"
+                }]
+              },
+              {
+                "tag_name": "v1.7.0-run.1",
+                "prerelease": true,
+                "published_at": "2026-12-06T06:37:42Z",
+                "assets": [{
+                  "name": "dsh-run-1.7.0-run.1-arm64.apk",
+                  "browser_download_url": "$downloads/v1.7.0-run.1/dsh-run-1.7.0-run.1-arm64.apk"
+                }]
+              },
+              {
+                "tag_name": "v1.7.0",
+                "name": "DSH Go 1.7.0",
+                "created_at": "2026-12-05T16:57:04Z",
+                "published_at": "2026-12-05T17:22:01Z",
+                "assets": [{
+                  "name": "dsh-go-1.7.0-arm64.apk",
+                  "browser_download_url": "$downloads/v1.7.0/dsh-go-1.7.0-arm64.apk"
+                }]
+              }
+            ]
+            """.trimIndent(),
+            supportedAbis = listOf("arm64-v8a")
+        )
+
+        val displayed = snapshot.withAppRelease(mapOf(repository.lowercase() to official))
+
+        assertEquals("2026-12-01T02:23:37Z", snapshot.withAppRelease(emptyMap()).releasedAt)
+        assertEquals("2026-12-05T17:22:01Z", displayed.releasedAt)
+        assertEquals("v1.7.0", displayed.release?.tag)
+        assertEquals("$downloads/v1.7.0/dsh-go-1.7.0-arm64.apk", displayed.release?.apkUrl)
+
+        val noGitHubRelease = mapOf(repository.lowercase() to ModuleCatalog.decodeAppRelease("[]"))
+        val storeOnly = snapshot.copy(release = ModuleRepo.RepoRelease(apkUrl = "https://store.example/app.apk"))
+        assertNull(snapshot.withAppRelease(noGitHubRelease).release)
+        assertEquals(storeOnly.release, storeOnly.withAppRelease(noGitHubRelease).release)
+    }
+
+    @Test
+    fun `app release chooses a compatible ABI regardless of asset order`() {
+        val downloads = "https://github.com/example/app/releases/download/v2"
+        val release = ModuleCatalog.decodeAppRelease(
+            """
+            [{
+              "tag_name": "v2",
+              "published_at": "2026-12-07T00:00:00Z",
+              "assets": [
+                { "name": "app-x86.apk", "browser_download_url": "$downloads/app-x86.apk" },
+                { "name": "app-arm64-v8a.apk", "browser_download_url": "$downloads/app-arm64-v8a.apk" },
+                { "name": "app-universal.apk", "browser_download_url": "$downloads/app-universal.apk" }
+              ]
+            }]
+            """.trimIndent(),
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+        )
+
+        assertEquals("$downloads/app-arm64-v8a.apk", release?.apkUrl)
+    }
+
+    @Test
+    fun `universal app asset is used when no exact ABI exists`() {
+        val downloads = "https://github.com/example/app/releases/download/v2"
+        val release = ModuleCatalog.decodeAppRelease(
+            """
+            [{
+              "tag_name": "v2",
+              "published_at": "2026-12-07T00:00:00Z",
+              "assets": [
+                { "name": "app-x86.apk", "browser_download_url": "$downloads/app-x86.apk" },
+                { "name": "app-universal.apk", "browser_download_url": "$downloads/app-universal.apk" }
+              ]
+            }]
+            """.trimIndent(),
+            supportedAbis = listOf("arm64-v8a")
+        )
+
+        assertEquals("$downloads/app-universal.apk", release?.apkUrl)
+    }
+
+    @Test
+    fun `release with only incompatible ABI assets is not installable`() {
+        val downloads = "https://github.com/example/app/releases/download/v2"
+        val release = ModuleCatalog.decodeAppRelease(
+            """
+            [{
+              "tag_name": "v2",
+              "published_at": "2026-12-07T00:00:00Z",
+              "assets": [
+                { "name": "app-x86.apk", "browser_download_url": "$downloads/app-x86.apk" },
+                { "name": "app-armeabi-v7a.apk", "browser_download_url": "$downloads/app-armeabi-v7a.apk" }
+              ]
+            }]
+            """.trimIndent(),
+            supportedAbis = listOf("arm64-v8a")
+        )
+
+        assertNull(release)
     }
 }
