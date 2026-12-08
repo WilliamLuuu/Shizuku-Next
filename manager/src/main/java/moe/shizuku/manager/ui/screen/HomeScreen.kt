@@ -149,6 +149,14 @@ import moe.shizuku.manager.utils.releaseNotesText
 import rikka.core.util.ClipboardUtils
 import rikka.shizuku.Shizuku
 
+private enum class HomeStartAction(val reason: String) {
+    START("home-start"),
+    RESTART("home-restart"),
+    WIRELESS("home-wireless"),
+    OPEN_ADB_PORT("open-adb-port"),
+    PAIR_WIRELESS("home-pair-wireless")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(bottomPadding: Dp) {
@@ -271,11 +279,32 @@ fun HomeScreen(bottomPadding: Dp) {
     // gates local-network discovery, and Android 13+ gates the local-only hotspot a no-network
     // (or forced-wireless) start may need. Asking here, on the path that needs them, keeps a
     // fresh install from failing with only a denial in the log.
-    var pendingStartAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingStartAction by rememberSaveable { mutableStateOf<HomeStartAction?>(null) }
+    var pendingStartMethod by rememberSaveable { mutableStateOf(ShizukuSettings.getStartMethod()) }
+
+    fun performStart(action: HomeStartAction, @ShizukuSettings.StartMethod method: Int) {
+        if (action == HomeStartAction.OPEN_ADB_PORT) {
+            scope.launch { openAdbPortAndStart(context) }
+            return
+        }
+        if (action == HomeStartAction.PAIR_WIRELESS) {
+            runCatching { context.showAccessibilityDialog() }
+                .onFailure { Diag.warn(TAG, "Could not open the pairing", it) }
+            return
+        }
+        ShizukuReceiverStarter.start(
+            context,
+            forceStart = action == HomeStartAction.RESTART,
+            userInitiated = true,
+            startMethod = method,
+            reason = action.reason
+        )
+    }
+
     val startPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        val action = pendingStartAction
+        val action = pendingStartAction ?: return@rememberLauncherForActivityResult
         pendingStartAction = null
         val permanentlyDenied = results
             .filterValues { !it }
@@ -295,22 +324,35 @@ fun HomeScreen(bottomPadding: Dp) {
         }
         // Otherwise carry on either way: a denial means discovery or the hotspot fails, which
         // the failure card then explains, rather than the tap appearing to do nothing.
-        action?.invoke()
+        performStart(action, pendingStartMethod)
     }
 
     fun startWithRequiredPermissions(
         @ShizukuSettings.StartMethod method: Int,
-        action: () -> Unit
+        action: HomeStartAction
     ) {
         val missing = listOfNotNull(
             localNetworkPermission()?.takeIf { context.needsLocalNetworkPermissionFor(method) },
             localHotspotPermission()?.takeIf { context.needsLocalHotspotPermissionFor(method) }
         ).distinct()
         if (missing.isEmpty()) {
-            action()
+            performStart(action, method)
         } else {
             pendingStartAction = action
+            pendingStartMethod = method
             startPermissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    fun startFromHome(@ShizukuSettings.StartMethod method: Int, action: HomeStartAction) {
+        if (method == ShizukuSettings.StartMethod.ROOT && StartMethodGuard.allowsAdbFallback()) {
+            // Root can resolve to ADB. Ask for permissions for the actual transport before starting.
+            scope.launch {
+                val resolved = withContext(Dispatchers.IO) { StartMethodGuard.resolve(method) }
+                startWithRequiredPermissions(resolved, action)
+            }
+        } else {
+            startWithRequiredPermissions(method, action)
         }
     }
 
@@ -319,10 +361,7 @@ fun HomeScreen(bottomPadding: Dp) {
      * asks the accessibility service to walk Developer options and read the code.
      */
     fun pairWireless() {
-        startWithRequiredPermissions(ShizukuSettings.StartMethod.WIRELESS) {
-            runCatching { context.showAccessibilityDialog() }
-                .onFailure { Diag.warn(TAG, "Could not open the pairing", it) }
-        }
+        startWithRequiredPermissions(ShizukuSettings.StartMethod.WIRELESS, HomeStartAction.PAIR_WIRELESS)
     }
 
     /**
@@ -633,9 +672,10 @@ fun HomeScreen(bottomPadding: Dp) {
                                             // Connect instead.
                                             // Opening the port borrows the wireless
                                             // connection, so it discovers the port too.
-                                            startWithRequiredPermissions(ShizukuSettings.StartMethod.USB) {
-                                                scope.launch { openAdbPortAndStart(context) }
-                                            }
+                                            startWithRequiredPermissions(
+                                                ShizukuSettings.StartMethod.USB,
+                                                HomeStartAction.OPEN_ADB_PORT
+                                            )
                                         },
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = MaterialTheme.colorScheme.error,
@@ -776,9 +816,7 @@ fun HomeScreen(bottomPadding: Dp) {
                     // Uses whichever method is set in Settings; never guesses from the
                     // last one that happened to work.
                     onStart = {
-                        startWithRequiredPermissions(ShizukuSettings.getStartMethod()) {
-                            ShizukuReceiverStarter.start(context, userInitiated = true, reason = "home-start")
-                        }
+                        startFromHome(ShizukuSettings.getStartMethod(), HomeStartAction.START)
                     },
                     // One tap, no confirmation: stopping is a normal action and the
                     // dialog only slowed it down. The shared stop also cancels a start that
@@ -787,14 +825,7 @@ fun HomeScreen(bottomPadding: Dp) {
                     // A bounce: forceStart replaces the running server instead of
                     // being ignored as "already running".
                     onRestart = {
-                        startWithRequiredPermissions(ShizukuSettings.getStartMethod()) {
-                            ShizukuReceiverStarter.start(
-                                context,
-                                forceStart = true,
-                                userInitiated = true,
-                                reason = "home-restart"
-                            )
-                        }
+                        startFromHome(ShizukuSettings.getStartMethod(), HomeStartAction.RESTART)
                     }
                 )
             }
@@ -867,14 +898,10 @@ fun HomeScreen(bottomPadding: Dp) {
                                 },
                                 enabled = !running,
                                 onClick = {
-                                    startWithRequiredPermissions(ShizukuSettings.StartMethod.WIRELESS) {
-                                        ShizukuReceiverStarter.start(
-                                            context,
-                                            userInitiated = true,
-                                            startMethod = ShizukuSettings.StartMethod.WIRELESS,
-                                            reason = "home-wireless"
-                                        )
-                                    }
+                                    startWithRequiredPermissions(
+                                        ShizukuSettings.StartMethod.WIRELESS,
+                                        HomeStartAction.WIRELESS
+                                    )
                                 }
                             )
                         }
