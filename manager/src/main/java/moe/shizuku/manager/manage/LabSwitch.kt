@@ -143,7 +143,9 @@ enum class LabSwitch(
 
         FIREWALL -> FirewallChain.isOn()
 
-        AUTOSTART -> AutoStartGate.isOn()
+        // The switch indicates that autostart is allowed. The stored gate applies a deny list.
+        // Without the service the switch has no readable permission state.
+        AUTOSTART -> if (Shizuku.pingBinder()) !AutoStartGate.isOn() else null
 
         // Any of the six being on counts, because the switch is about the feature doing
         // something: turning it off is how a phone stops hiding, and that is the direction
@@ -188,7 +190,12 @@ enum class LabSwitch(
 
         FIREWALL -> if (FirewallChain.setOn(on)) on else FirewallChain.isOn()
 
-        AUTOSTART -> if (AutoStartGate.setOn(context, on)) on else isOn()
+        AUTOSTART -> when {
+            !Shizuku.pingBinder() -> null
+            AutoStartGate.setOn(context, !on) -> on
+            // A partially restored deny list keeps the gate armed. Report its actual state.
+            else -> isOn()
+        }
 
         HIDING -> {
             Signal.entries.forEach { Hiding.setSignalEnabled(it, on) }
@@ -378,7 +385,7 @@ enum class LabSwitch(
          */
         internal fun tapTurnsOn(current: Boolean?): Boolean = current != true
 
-        /** Tells the widget for [switch] that the tile changed it. */
+        /** Tells the widget for [switch] to refresh after a change from the tile or screen. */
         fun notifyChanged(context: Context, switch: LabSwitch) {
             context.sendBroadcast(
                 android.content.Intent(ACTION_CHANGED)

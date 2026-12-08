@@ -879,6 +879,14 @@ object PackageTools {
         parseOpDenied(runShellCommand("cmd appops query-op --user $userId $op deny"))
 
     /**
+     * The packages with [op] restricted (`deny` or `ignore`). RUN_ANY_IN_BACKGROUND restricts
+     * background execution under both modes, so Autostart treats either mode as blocked.
+     */
+    fun readOpRestricted(op: String, userId: Int = UserHandleCompat.myUserId()): Set<String> =
+        readOpDenied(op, userId) +
+            parseOpDenied(runShellCommand("cmd appops query-op --user $userId $op ignore"))
+
+    /**
      * The names `cmd appops query-op` printed, and only the ones that are names.
      *
      * A line that is not a package name is not a package. `query-op` is asked for an op by the
@@ -939,6 +947,22 @@ object PackageTools {
             .toSet()
         return ShizukuSystemApis.getUsers().flatMap { user ->
             readOpDenied(op, user.id).map { FirewallKey.of(user.id, it) }
+        }.filterTo(mutableSetOf()) { it in installed }
+    }
+
+    /**
+     * The apps with [op] restricted (`deny` or `ignore`) under any user, as `user:package` keys.
+     */
+    fun readOpRestrictedInstalledKeys(context: Context, op: String): Set<String> {
+        if (!ShizukuStateMachine.isRunning()) return emptySet()
+
+        val installed = InstalledPackages.allUsers(context, 0)
+            .mapNotNull { pi ->
+                pi.applicationInfo?.uid?.let { FirewallKey.fromUid(it, pi.packageName) }
+            }
+            .toSet()
+        return ShizukuSystemApis.getUsers().flatMap { user ->
+            readOpRestricted(op, user.id).map { FirewallKey.of(user.id, it) }
         }.filterTo(mutableSetOf()) { it in installed }
     }
 
