@@ -475,6 +475,12 @@
     <string name="home_status_transport_label">连接方式</string>
     <string name="home_status_started_with">当前</string>
     <string name="home_status_started_default">默认</string>
+    <string name="home_choose_start_method">选择启动方式</string>
+    <string name="home_next_start_method">下次启动：%1$s</string>
+    <string name="home_root_not_detected">尚未检测到 Root 权限</string>
+    <string name="home_set_default_start_method">设为默认</string>
+    <string name="home_use_start_method_once">仅本次</string>
+    <string name="home_start_via_adb_command">ADB 命令启动</string>
     <string name="uid_label">UID</string>
     <string name="uid_name_format">(%1$s)</string>
     <string name="uid_name_root">root</string>
@@ -722,6 +728,8 @@
     <string name="stealth_stub_note">取消隐藏时会在 Shizuku 原包名处创建一个小型占位应用，让查找它的应用仍能正常工作。占位应用会将请求转发给隐藏后的 Shizuku，它不是第二个副本。重新隐藏时会移除占位应用。</string>
     <!-- Settings -->
     <string name="settings_start_on_boot">开机自启</string>
+    <string name="home_boot_autostart_on">开机自启 开</string>
+    <string name="home_boot_autostart_off">开机自启 关</string>
     <string name="settings_use_system_color">使用系统主题颜色</string>
     <string name="settings_use_system_color_summary">跟随系统配色</string>
     <string name="settings_always_show_navigation_bar">总是显示导航栏</string>
@@ -737,6 +745,8 @@
     <string name="settings_start_method">默认启动方式</string>
     <string name="settings_start_method_root_unavailable">此设备无法使用 root，将改用无线调试启动。</string>
     <string name="settings_start_method_root_unavailable_usb">本设备未 Root，已回退至 USB 启动方式。</string>
+    <string name="settings_prefer_no_wifi_start">优先尝试无 Wi-Fi 启动（实验性）</string>
+    <string name="settings_prefer_no_wifi_start_summary">使用无线调试启动时，先尝试无 Wi-Fi 启动。在发送启动命令前遇到可恢复的发现或连接失败时，回退到普通无线调试。</string>
     <string name="start_method_wireless_no_network">无 Wi-Fi</string>
     <string name="start_method_wireless">无线</string>
     <string name="start_method_usb">USB</string>

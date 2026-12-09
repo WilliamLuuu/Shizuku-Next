@@ -3,10 +3,12 @@ package moe.shizuku.manager.utils
 import android.Manifest.permission.WRITE_SECURE_SETTINGS
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.IBinder
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +24,7 @@ import moe.shizuku.manager.utils.Diag
 import moe.shizuku.manager.manage.HidingGrants
 import moe.shizuku.manager.manage.LabsReapply
 import moe.shizuku.manager.receiver.ShizukuReceiverStarter
+import moe.shizuku.manager.start.AdbPortPersistence
 import moe.shizuku.manager.start.applyAdbWithoutDeveloperOptions
 import moe.shizuku.manager.start.grantLocalHotspotPermissionIfNeeded
 import moe.shizuku.manager.start.grantWriteSecureSettingsIfNeeded
@@ -59,7 +62,16 @@ object ShizukuStateMachine {
      */
     const val STARTING_GRACE_MS = 60_000L
 
-    private var state = AtomicReference<State>(State.STOPPED)
+    private data class LaunchState(
+        val state: State,
+        val generation: Long = 0L,
+        val previousBinder: IBinder? = null,
+        val adbStarterMethod: Int? = null,
+        val adbTransport: Int? = null
+    )
+
+    private val state = AtomicReference(LaunchState(State.STOPPED))
+    private val startGeneration = AtomicLong(0L)
 
     /** When the state last became STARTING, on the elapsed-realtime clock. */
     @Volatile
@@ -75,11 +87,68 @@ object ShizukuStateMachine {
         )
     }
 
-    fun get(): State = state.get()
+    fun get(): State = state.get().state
+
+    /**
+     * Marks the beginning of a new start attempt and resets any previous launch metadata.
+     *
+     * Carrying [previousBinder] prevents a poll that still observes the old server during a
+     * restart from confirming the launch early and running after-start toggle changes.
+     */
+    fun beginStarting(previousBinder: IBinder? = null): Long {
+        val generation = startGeneration.incrementAndGet()
+        startingSince = SystemClock.elapsedRealtime()
+        val previous = state.getAndSet(
+            LaunchState(
+                state = State.STARTING,
+                generation = generation,
+                previousBinder = previousBinder
+            )
+        )
+        if (previous.state != State.STARTING) {
+            Diag.info("ShizukuStateMachine", "${previous.state.name} -> STARTING${BootTimeline.suffix()}")
+            listeners.forEach { listener ->
+                runCatching { listener(State.STARTING) }
+                    .onFailure { Diag.warn("ShizukuStateMachine", "A state listener failed", it) }
+            }
+            Log.d("ShizukuStateMachine", State.STARTING.toString())
+        }
+        return generation
+    }
+
+    // Capture the method and transport before the command: the binder can arrive before ADB returns.
+    // Bind them to the current start generation so a failed or replaced attempt never labels a later server.
+    fun onAdbStarterSent(
+        generation: Long,
+        @ShizukuSettings.StartMethod method: Int,
+        transport: Int = ShizukuSettings.ADB_TRANSPORT_UNKNOWN
+    ) {
+        state.updateAndGet {
+            if (it.state == State.STARTING && it.generation == generation) {
+                it.copy(adbStarterMethod = method, adbTransport = transport)
+            } else {
+                it
+            }
+        }
+    }
 
     private fun transition(transform: (State) -> State) {
-        val oldState = state.getAndUpdate(transform)
+        val previous = state.getAndUpdate {
+            val next = transform(it.state)
+            when {
+                next == State.STARTING -> LaunchState(
+                    state = State.STARTING,
+                    generation = startGeneration.incrementAndGet()
+                )
+                next == it.state -> it
+                else -> LaunchState(next)
+            }
+        }
+        val oldState = previous.state
         val newState = transform(oldState)
+        if (newState == State.STARTING) {
+            startingSince = SystemClock.elapsedRealtime()
+        }
         if(oldState != newState) {
             // Every transition, into the log the phone can read: "why did Shizuku stop" is
             // usually answered by the sequence of these rather than by any one line.
@@ -87,10 +156,28 @@ object ShizukuStateMachine {
             Diag.info("ShizukuStateMachine", "${oldState.name} -> ${newState.name}$stamp")
             // After the line, so the RUNNING that ends the first start is itself stamped.
             if (newState == State.RUNNING) BootTimeline.markRunning()
-            if (newState == State.STARTING) startingSince = SystemClock.elapsedRealtime()
             // A confirmed running server lifts manual-stop suppression, so a
             // later crash is auto-restarted by the watchdog.
             if (newState == State.RUNNING) {
+                val confirmedNewBinder = previous.previousBinder == null ||
+                    Shizuku.getBinder() !== previous.previousBinder
+                if (confirmedNewBinder) {
+                    previous.adbStarterMethod?.let { method ->
+                        ShizukuSettings.setRunningStartMethod(method)
+                        ShizukuSettings.setLastAdbTransport(
+                            previous.adbTransport ?: ShizukuSettings.ADB_TRANSPORT_UNKNOWN
+                        )
+                    }
+                }
+                if (previous.adbStarterMethod == null && ShizukuSettings.getPersistAdbPortAuto()) {
+                    val defaultMethod = ShizukuSettings.getStartMethod()
+                    afterStartScope.launch {
+                        runCatching { AdbPortPersistence.reconcile(appContext, defaultMethod) }
+                            .onFailure {
+                                Diag.warn("ShizukuStateMachine", "Could not reconcile the ADB port", it)
+                            }
+                    }
+                }
                 ShizukuSettings.setManuallyStopped(false)
                 // A server that is up is one the watchdog may keep up: the boot gate is over
                 // until the next reboot.
@@ -128,8 +215,10 @@ object ShizukuStateMachine {
                 // Only a start that actually went through STARTING: a server that was already
                 // up when this process started is not a start, and applying the after-start
                 // toggles then would keep undoing the user's changes.
-                if (oldState == State.STARTING) {
-                    disableDebuggingTogglesAfterStartIfAsked()
+                if (oldState == State.STARTING && confirmedNewBinder) {
+                    disableDebuggingTogglesAfterStartIfAsked(
+                        previous.adbStarterMethod == ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK
+                    )
                 }
             }
             // A deliberate stop (STOPPING -> STOPPED) is where the debugging toggles get
@@ -211,13 +300,13 @@ object ShizukuStateMachine {
             if (ShizukuSettings.getAutoDisableUsbDebugging()) {
                 Settings.Global.putInt(appContext.contentResolver, Settings.Global.ADB_ENABLED, 0)
             }
-            // Wireless debugging is kept on by default that is what lets Shizuku restart
-            // with no Wi-Fi so turning it off with Shizuku is opt-in. The opt-in is
-            // ignored while the experiment that keeps it on without a network is in use:
-            // stopping Shizuku would otherwise undo the state the whole trick exists to
-            // hold, and the next start would have to win it all over again.
+            // Wireless debugging stays on by default so the next start can reuse it. Even when
+            // the user opts to turn it off on Stop, a session started without Wi-Fi keeps it while
+            // that preference is enabled. Otherwise the next offline start would have to recover
+            // the debugging state that this attempt already prepared.
             if (ShizukuSettings.getAutoDisableWirelessDebugging() &&
-                !ShizukuSettings.getForceWirelessDebugging()
+                !(ShizukuSettings.getPreferNoWifiStart() &&
+                    ShizukuSettings.getRunningStartMethod() == ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK)
             ) {
                 Settings.Global.putInt(appContext.contentResolver, "adb_wifi_enabled", 0)
             }
@@ -232,7 +321,7 @@ object ShizukuStateMachine {
      * The writes run off the main thread because the ones the app may not make directly fall
      * back to the server, which blocks on its answer.
      */
-    private fun disableDebuggingTogglesAfterStartIfAsked() {
+    private fun disableDebuggingTogglesAfterStartIfAsked(startWithoutWifi: Boolean) {
         val usb = ShizukuSettings.getAutoDisableUsbDebugging() &&
             ShizukuSettings.getAutoDisableUsbDebuggingAfterStart()
         val wireless = ShizukuSettings.getAutoDisableWirelessDebugging() &&
@@ -253,7 +342,6 @@ object ShizukuStateMachine {
                 }
                 // Start without Wi-Fi needs both toggles to raise adbd and keep its classic
                 // port, so the after-start state leaves them alone there.
-                val startWithoutWifi = ShizukuSettings.getForceWirelessDebugging()
                 if (usb && !startWithoutWifi &&
                     !appContext.writeGlobalSetting(Settings.Global.ADB_ENABLED, 0)
                 ) {
@@ -287,7 +375,7 @@ object ShizukuStateMachine {
      * state alone cannot: see [STARTING_GRACE_MS].
      */
     fun startingAgeMs(): Long? =
-        if (state.get() == State.STARTING) SystemClock.elapsedRealtime() - startingSince else null
+        if (get() == State.STARTING) SystemClock.elapsedRealtime() - startingSince else null
 
     /**
      * Brings the state in line with the binder.
@@ -297,17 +385,22 @@ object ShizukuStateMachine {
      * happened. A start that really failed says so itself, through [markStartFailed].
      */
     fun update(): State {
+        val current = state.get()
         val alive = Shizuku.pingBinder()
-        val state = resolvePolledState(get(), alive, startingAgeMs(), STARTING_GRACE_MS)
-        if (state != get()) set(state)
+        val confirmedAlive = alive &&
+            !(current.state == State.STARTING &&
+                current.previousBinder != null &&
+                Shizuku.getBinder() === current.previousBinder)
+        val next = resolvePolledState(current.state, confirmedAlive, startingAgeMs(), STARTING_GRACE_MS)
+        if (next != current.state) set(next)
         // Also covers a server that was already running when this process started, or a
         // permission that was revoked behind our back: there is no transition to hook then.
-        if (state == State.RUNNING) {
+        if (next == State.RUNNING) {
             grantWriteSecureSettingsIfNeeded()
             grantLocalHotspotPermissionIfNeeded()
             grantHidingAccessIfListsAreInUse()
         }
-        return state
+        return next
     }
 
     /**
@@ -336,7 +429,7 @@ object ShizukuStateMachine {
 
     fun addListener(listener: (State) -> Unit) {
         listeners.add(listener)
-        listener(state.get())
+        listener(get())
     }
 
     fun removeListener(listener: (State) -> Unit) {

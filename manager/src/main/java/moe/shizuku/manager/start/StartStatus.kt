@@ -47,7 +47,7 @@ sealed interface StartStatus {
  * screen shows the reason (and a fix action where one exists).
  */
 /** The message shown when a USB start finds no classic ADB port. */
-fun Context.usbStartNoPortMessage(): String = getString(R.string.start_failed_usb_no_port)
+fun Context.usbStartNoPortMessage(): String = getString(R.string.start_failed_usb_no_port_no_option)
 
 /** Display name of a start method, shared by the home and settings screens. */
 @StringRes
@@ -55,10 +55,10 @@ fun startMethodLabelRes(@ShizukuSettings.StartMethod method: Int): Int = when (m
     ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK ->
         R.string.start_method_wireless_no_network
 
-    ShizukuSettings.StartMethod.USB -> R.string.start_method_usb
+    ShizukuSettings.StartMethod.USB -> R.string.lab_switch_usb_debugging
     ShizukuSettings.StartMethod.SYSTEM -> R.string.start_method_system
     ShizukuSettings.StartMethod.ROOT -> R.string.start_method_root
-    else -> R.string.start_method_wireless
+    else -> R.string.lab_switch_wireless_debugging
 }
 
 /**
@@ -66,11 +66,12 @@ fun startMethodLabelRes(@ShizukuSettings.StartMethod method: Int): Int = when (m
  * recorded (e.g. something outside the app started it).
  */
 @StringRes
-fun runningStartMethodLabelRes(): Int? = when (ShizukuSettings.getRunningStartMethod()) {
-    ShizukuSettings.StartMethod.WIRELESS -> R.string.start_method_wireless
-    ShizukuSettings.StartMethod.USB -> R.string.start_method_usb
-    ShizukuSettings.StartMethod.SYSTEM -> R.string.start_method_system
-    ShizukuSettings.StartMethod.ROOT -> R.string.start_method_root
+fun runningStartMethodLabelRes(): Int? = when (val method = ShizukuSettings.getRunningStartMethod()) {
+    ShizukuSettings.StartMethod.WIRELESS,
+    ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK,
+    ShizukuSettings.StartMethod.USB,
+    ShizukuSettings.StartMethod.SYSTEM,
+    ShizukuSettings.StartMethod.ROOT -> startMethodLabelRes(method)
     else -> null
 }
 

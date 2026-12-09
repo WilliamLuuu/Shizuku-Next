@@ -27,6 +27,8 @@ import static java.lang.annotation.RetentionPolicy.SOURCE;
 public class ShizukuSettings {
 
     public static final String NAME = "settings";
+    private static final String LEGACY_FORCE_WIRELESS_DEBUGGING = "force_wireless_debugging";
+
     public static class Keys {
         public static final String KEY_START_ON_BOOT = "start_on_boot";
         public static final String KEY_ADB_WITHOUT_DEVELOPER_OPTIONS = "adb_without_developer_options";
@@ -114,7 +116,7 @@ public class ShizukuSettings {
 
         /** Whether a Root start with no root may fall back to an ADB start. */
         public static final String KEY_ADB_FALLBACK = "adb_fallback";
-        public static final String KEY_FORCE_WIRELESS_DEBUGGING = "force_wireless_debugging";
+        public static final String KEY_PREFER_NO_WIFI_START = "prefer_no_wifi_start";
         public static final String KEY_PERSIST_ADB_PORT = "persist_adb_port";
 
         /** Whether the persistent ADB port was written by the no-network fallback, not by the user. */
@@ -235,32 +237,47 @@ public class ShizukuSettings {
         int ROOT = 3;
 
         /**
-         * Wireless debugging with the no-network experiment pinned on.
-         *
-         * The experiment used to be a setting somebody had to remember to switch on beside
-         * the method, which is two settings that can disagree about how a start should work.
-         * As a method it says what it does, and it is offered only while that experiment is
-         * enabled, since without it there is nothing to choose.
+         * Identifies a wireless attempt that used the experimental no-Wi-Fi path.
+         * Older versions offered this as a standalone default only while the experiment was
+         * enabled. The default and the experiment switch were saved separately and could
+         * disagree. A saved value of 4 migrates to WIRELESS where supported and opts in to the
+         * no-Wi-Fi preference when the new preference has no saved value.
          */
         int WIRELESS_NO_NETWORK = 4;
     }
 
+    private static void migrateWirelessStartPreferences(SharedPreferences prefs) {
+        boolean wirelessSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R;
+        int savedMethod = prefs.getInt(Keys.KEY_START_METHOD, START_METHOD_UNRECORDED);
+        boolean legacyNoWifiDefault = savedMethod == StartMethod.WIRELESS_NO_NETWORK;
+        // Wireless debugging requires Android 11. Restoring settings from a newer device or
+        // reading a choice saved before the version check can leave an older device with a
+        // wireless default it cannot use. Persist USB so later starts also use a supported method.
+        boolean replaceDefault = legacyNoWifiDefault ||
+                (!wirelessSupported && savedMethod == StartMethod.WIRELESS);
+        boolean migratePreference = wirelessSupported && !prefs.contains(Keys.KEY_PREFER_NO_WIFI_START)
+                && (legacyNoWifiDefault || prefs.contains(LEGACY_FORCE_WIRELESS_DEBUGGING));
+        if (!replaceDefault && !migratePreference) return;
+
+        SharedPreferences.Editor editor = prefs.edit();
+        if (replaceDefault) {
+            editor.putInt(Keys.KEY_START_METHOD, wirelessSupported ? StartMethod.WIRELESS : StartMethod.USB);
+        }
+        if (migratePreference) {
+            // The old default was an explicit choice. Otherwise carry over the old toggle
+            // independently of the saved default (which could be Root, USB, or System).
+            editor.putBoolean(Keys.KEY_PREFER_NO_WIFI_START, legacyNoWifiDefault
+                    || prefs.getBoolean(LEGACY_FORCE_WIRELESS_DEBUGGING, false));
+        }
+        editor.apply();
+    }
+
     @StartMethod
-    public static int getStartMethod() {
+    public static synchronized int getStartMethod() {
         SharedPreferences prefs = getPreferences();
+        migrateWirelessStartPreferences(prefs);
         if (prefs.contains(Keys.KEY_START_METHOD)) {
-            int method = prefs.getInt(Keys.KEY_START_METHOD, StartMethod.WIRELESS);
-            // Wireless debugging is Android 11 and newer. A setting carried over from a newer
-            // device, or stored before this check existed, would otherwise send every start to
-            // a method this Android version cannot run. Android never becomes older, so the
-            // stored choice can be moved to USB for good.
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
-                    && (method == StartMethod.WIRELESS
-                    || method == StartMethod.WIRELESS_NO_NETWORK)) {
-                method = StartMethod.USB;
-                prefs.edit().putInt(Keys.KEY_START_METHOD, method).apply();
-            }
-            return method;
+            return prefs.getInt(Keys.KEY_START_METHOD, StartMethod.WIRELESS);
         }
 
         // Nothing chosen yet, on a phone that has just been set up: follow how the server was
@@ -280,7 +297,7 @@ public class ShizukuSettings {
         return method;
     }
 
-    public static void setStartMethod(@StartMethod int method) {
+    public static synchronized void setStartMethod(@StartMethod int method) {
         getPreferences().edit().putInt(Keys.KEY_START_METHOD, method).apply();
     }
 
@@ -624,20 +641,22 @@ public class ShizukuSettings {
     }
 
     /**
-     * Keep wireless debugging on without a Wi-Fi network by asking for it over and over,
-     * the way the Settings toggle cannot be asked while offline.
+     * Whether a wireless start should try the no-Wi-Fi path first.
      *
-     * Off by default, and deliberately so: what makes it work is a platform bug, so it can
-     * stop working after a system update, and it asks for a state a managed device would
-     * normally refuse to grant. Nothing relies on it, so a start that cannot use it simply
-     * behaves as it did before.
+     * Off by default because the experiment relies on framework behaviour that can change
+     * after a system update. Device policy can still refuse the attempt. If discovery or the
+     * connection fails before sending the starter, ordinary wireless debugging can take over
+     * when the failure permits it.
      */
-    public static boolean getForceWirelessDebugging() {
-        return getPreferences().getBoolean(Keys.KEY_FORCE_WIRELESS_DEBUGGING, false);
+    public static synchronized boolean getPreferNoWifiStart() {
+        SharedPreferences prefs = getPreferences();
+        migrateWirelessStartPreferences(prefs);
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && prefs.getBoolean(Keys.KEY_PREFER_NO_WIFI_START, false);
     }
 
-    public static void setForceWirelessDebugging(boolean enable) {
-        getPreferences().edit().putBoolean(Keys.KEY_FORCE_WIRELESS_DEBUGGING, enable).apply();
+    public static synchronized void setPreferNoWifiStart(boolean enabled) {
+        getPreferences().edit().putBoolean(Keys.KEY_PREFER_NO_WIFI_START, enabled).apply();
     }
 
     /**
