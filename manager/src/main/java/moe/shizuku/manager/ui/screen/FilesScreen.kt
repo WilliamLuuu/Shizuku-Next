@@ -81,10 +81,14 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.shizuku.manager.BuildConfig
 import moe.shizuku.manager.R
+import moe.shizuku.manager.ShizukuSettings
+import moe.shizuku.manager.utils.ExternalApkInstaller
 import moe.shizuku.manager.files.FileKind
 import moe.shizuku.manager.files.FileOperations
 import moe.shizuku.manager.files.PrivilegedFiles
@@ -169,12 +173,41 @@ fun FilesScreen(bottomPadding: Dp, onBack: () -> Unit) {
     var progress by remember { mutableStateOf<FileOperations.Progress?>(null) }
     val cancelling = remember { AtomicBoolean(false) }
 
-    // Installing is the one thing a package is for, so tapping one goes to the installer rather
+    // By default tapping a package goes to the built-in installer rather
     // than through "open with" - which would offer a package installer the system has to ask
     // about, where this runs the command itself.
     var installing by remember { mutableStateOf<String?>(null) }
+    var probe by remember { mutableStateOf<Job?>(null) }
 
     val selecting = selected.isNotEmpty()
+
+    fun openPackage(full: String) {
+        val directory = path
+        if (!ShizukuSettings.getUseDefaultPackageHandler() ||
+            (!full.endsWith(".apk", true) && !ShizukuSettings.getUseDefaultHandlerForSplits())
+        ) {
+            installing = full
+            return
+        }
+        probe = scope.launch {
+            var snapshot: ExternalApkInstaller.Snapshot? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val descriptor = PrivilegedFiles.openRead(full)
+                    ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                        snapshot = ExternalApkInstaller.snapshot(context, full, it, descriptor.statSize)
+                    }
+                }
+                if (directory != path || selected.isNotEmpty()) return@launch
+                if (snapshot?.dispatch() == true) return@launch
+            } catch (_: Exception) {
+                ensureActive()
+            } finally {
+                snapshot?.release()
+            }
+            if (directory == path && selected.isEmpty()) installing = full
+        }
+    }
 
     /**
      * Runs one operation, with the progress and the cancelling it needs.
@@ -217,7 +250,10 @@ fun FilesScreen(bottomPadding: Dp, onBack: () -> Unit) {
     }
 
     // A selection belongs to the folder it was made in; nothing below this is about the old one.
-    LaunchedEffect(path) { selected = emptySet() }
+    LaunchedEffect(path) {
+        probe?.cancel()
+        selected = emptySet()
+    }
 
     val shown = remember(entries, sort, descending, showHidden) {
         val visible = entries.orEmpty().filter { showHidden || !it.name.startsWith(".") }
@@ -283,6 +319,7 @@ fun FilesScreen(bottomPadding: Dp, onBack: () -> Unit) {
                             leadingIcon = { Icon(Icons.Outlined.SelectAll, contentDescription = null) },
                             onClick = {
                                 actionsMenu = false
+                                probe?.cancel()
                                 selected = shown.map { join(path, it.name) }.toSet()
                             }
                         )
@@ -381,7 +418,10 @@ fun FilesScreen(bottomPadding: Dp, onBack: () -> Unit) {
                             )
                         }
                     }
-                    IconButton(onClick = { ask = Ask.Folder() }) {
+                    IconButton(onClick = {
+                        probe?.cancel()
+                        ask = Ask.Folder()
+                    }) {
                         Icon(
                             Icons.Outlined.CreateNewFolder,
                             contentDescription = stringResource(R.string.files_action_new_folder)
@@ -561,15 +601,20 @@ fun FilesScreen(bottomPadding: Dp, onBack: () -> Unit) {
                         selected = full in selected,
                         selecting = selecting,
                         onClick = {
+                            // A second tap supersedes a pending handoff, even in the same folder.
+                            probe?.cancel()
                             when {
                                 selecting -> selected = toggle(selected, full)
                                 entry.directory -> path = full
-                                kindOf(entry.name, false) == FileKind.PACKAGE -> installing = full
+                                kindOf(entry.name, false) == FileKind.PACKAGE -> openPackage(full)
                                 !openWith(context, full, entry.name) ->
                                     preview = Preview.Loading(full)
                             }
                         },
-                        onLongClick = { selected = toggle(selected, full) }
+                        onLongClick = {
+                            probe?.cancel()
+                            selected = toggle(selected, full)
+                        }
                     )
                 }
             }

@@ -21,6 +21,7 @@ import moe.shizuku.manager.ui.theme.ShizukuTheme
 import moe.shizuku.manager.utils.AppLocale
 import moe.shizuku.manager.utils.Diag
 import moe.shizuku.manager.utils.EnvironmentUtils
+import moe.shizuku.manager.utils.ExternalApkInstaller
 
 class MainActivity : FragmentActivity() {
 
@@ -64,6 +65,12 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         AppLocale.reconcile(this)
+        ExternalApkInstaller.setResumed(this, true)
+    }
+
+    override fun onPause() {
+        ExternalApkInstaller.setResumed(this, false)
+        super.onPause()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

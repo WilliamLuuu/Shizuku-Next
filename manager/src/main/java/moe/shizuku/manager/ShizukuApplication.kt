@@ -6,6 +6,10 @@ import android.os.Build
 import android.util.Log
 import androidx.appcompat.app.AppCompatDelegate
 import com.topjohnwu.superuser.Shell
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import moe.shizuku.manager.ktx.logd
 import moe.shizuku.manager.ktx.isUserUnlockedCompat
 import moe.shizuku.manager.manage.Activities
@@ -17,6 +21,7 @@ import moe.shizuku.manager.service.WatchdogService
 import moe.shizuku.manager.utils.AppLocale
 import moe.shizuku.manager.utils.BootTimeline
 import moe.shizuku.manager.utils.Diag
+import moe.shizuku.manager.utils.ExternalApkInstaller
 import moe.shizuku.manager.utils.ShizukuStateMachine
 import moe.shizuku.manager.worker.UpdateCheckWorker
 import org.lsposed.hiddenapibypass.HiddenApiBypass
@@ -95,6 +100,10 @@ class ShizukuApplication : Application() {
         // WorkManager needs the unlock, so a process that woke earlier leaves it to the next
         // ordinary start; the periodic request itself survives if it was scheduled already.
         if (context.isUserUnlockedCompat()) UpdateCheckWorker.schedule(context)
+        CoroutineScope(Dispatchers.Main).launch {
+            if (!context.isUserUnlockedCompat()) ExternalApkInstaller.awaitResumedActivity()
+            withContext(Dispatchers.IO) { ExternalApkInstaller.pruneStaleHandoffs(context) }
+        }
 
         // Hiding and force dark are both rules about the app in front, and the same watch holds
         // both. A process that died while either was armed starts it again rather than leaving the

@@ -3,8 +3,13 @@ package moe.shizuku.manager.install
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import java.io.InputStream
+import java.util.UUID
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import moe.shizuku.manager.files.FileOperations
 import moe.shizuku.manager.files.PrivilegedFiles
@@ -105,11 +110,13 @@ object AppInstall {
         options: Options,
         onOutput: (String) -> Unit = {}
     ): Outcome = withContext(Dispatchers.IO) {
+        // One working directory per install, under the shell's own, because the package has to
+        // be installed from there and from nowhere else. See [single].
+        val work = "$ShellWorkspace/install-${UUID.randomUUID()}"
+        var unpacking = false
         try {
-            // One working directory per install, under the shell's own, because the package has to
-            // be installed from there and from nowhere else. See [single].
-            val work = "$ShellWorkspace/install-${System.currentTimeMillis()}"
             val apks = if (isContainer(target)) {
+                unpacking = true
                 unpackInto(target, work, onOutput)
             } else {
                 listOf(target)
@@ -142,7 +149,9 @@ object AppInstall {
                 session(apks, options, work, onOutput)
             }
 
+            currentCoroutineContext().ensureActive()
             val output = PrivilegedFiles.exec(script)
+            unpacking = false
             onOutput(output)
             // `pm` answers a refused install with a line starting "Failure" and still exits zero in
             // some releases, so the output is read as well as the exit code.
@@ -159,8 +168,12 @@ object AppInstall {
                 Outcome.Done(output, flags(options))
             }
         } catch (t: Throwable) {
+            currentCoroutineContext().ensureActive()
             Diag.warn(TAG, "installing ${name(target)} failed", t)
             Outcome.Failed(t.message ?: "the install failed")
+        } finally {
+            // The script removes its workspace, but cancellation or a damaged APK can stop us earlier.
+            if (unpacking) runCatching { PrivilegedFiles.delete(work) }
         }
     }
 
@@ -231,12 +244,13 @@ object AppInstall {
 
         return buildString {
             appendLine("W=${quoted(work)}")
-            appendLine("rm -rf \"\$W\"")
-            appendLine("mkdir -p \"\$W\" || { echo 'Failure: no working directory under $ShellWorkspace'; exit 1; }")
             if (!staged) {
+                // A bundle containing only base.apk already lives in W. Removing W here
+                // would delete the only APK before pm can read it.
+                appendLine("mkdir -p \"\$W\" || { echo 'Failure: no working directory under $ShellWorkspace'; exit 1; }")
                 appendLine("cp ${quoted(apk)} \"\$W\"/ || { echo 'Failure: could not copy the package'; rm -rf \"\$W\"; exit 1; }")
             }
-            appendLine("pm install ${flags(options).joinToString(" ")} ${quoted(source)}")
+            appendLine("pm install ${flags(options).joinToString(" ", transform = ::quoted)} ${quoted(source)}")
             appendLine("rc=\$?")
             appendLine("rm -rf \"\$W\"")
             appendLine("exit \$rc")
@@ -258,7 +272,7 @@ object AppInstall {
     ): String {
         val sizes = apks.map { it to sizeOf(it) }
         val total = sizes.sumOf { it.second }
-        val flagLine = flags(options).joinToString(" ")
+        val flagLine = flags(options).joinToString(" ", transform = ::quoted)
 
         return buildString {
             appendLine("W=${quoted(work)}")
@@ -321,16 +335,35 @@ object AppInstall {
      * through [PrivilegedFiles], so the file arrives with the shell's own permissions rather than
      * this app's, and it is the caller's to remove afterwards.
      */
-    suspend fun stage(source: InputStream, name: String): String? = withContext(Dispatchers.IO) {
-        runCatching {
-            val target = "$ShellWorkspace/${name.ifBlank { "package.apk" }}"
-
+    suspend fun stage(source: InputStream, name: String): String {
+        // Only the suffix is useful to the archive probe. Provider display names may
+        // contain paths, and two downloads with the same name must never share a file.
+        val suffix = name.substringAfterLast('.', "").lowercase()
+            .takeIf { it in setOf("apk", "apks", "apkm", "xapk") } ?: "bin"
+        val target = "$ShellWorkspace/installer-${UUID.randomUUID()}.$suffix"
+        val job = currentCoroutineContext()
+        return try {
             ParcelFileDescriptor.AutoCloseOutputStream(PrivilegedFiles.openWrite(target)).use { sink ->
-                source.copyTo(sink)
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    job.ensureActive()
+                    val count = source.read(buffer)
+                    if (count < 0) break
+                    sink.write(buffer, 0, count)
+                }
             }
-
             target
-        }.getOrNull()
+        } catch (e: Exception) {
+            runCatching { PrivilegedFiles.delete(target, recursive = false) }
+            throw e
+        }
+    }
+
+    internal suspend fun removeStaged(path: String?) {
+        if (path == null) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            runCatching { PrivilegedFiles.delete(path, recursive = false) }
+        }
     }
 
     /**
@@ -340,7 +373,7 @@ object AppInstall {
      * unpacking is this app's own, through the same descriptors everything else uses, and the
      * result is left in the one directory both this app and the shell can be sure of.
      */
-    private fun isContainer(target: String): Boolean {
+    private suspend fun isContainer(target: String): Boolean {
         if (listOf(".apks", ".apkm", ".xapk").any { target.endsWith(it, ignoreCase = true) }) {
             return true
         }
@@ -349,30 +382,41 @@ object AppInstall {
         // whether it holds apks of its own.
         if (target.endsWith(".apk", ignoreCase = true)) return false
 
-        return runCatching {
-            var found = false
-            PrivilegedFiles.openRead(target).use { descriptor ->
-                ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
-                    ZipInputStream(input).use { zip ->
-                        var entries = 0
-                        while (entries < MAX_PROBE_ENTRIES) {
-                            val entry = zip.nextEntry ?: break
-                            entries++
-                            if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
-                                found = true
-                                break
-                            }
-                        }
-                    }
-                }
+        return try {
+            ParcelFileDescriptor.AutoCloseInputStream(PrivilegedFiles.openRead(target)).use { probeSplit(it) }
+        } catch (_: java.io.IOException) {
+            false
+        }
+    }
+
+    // A missing central directory can still leave readable local entries. Keep this fallback
+    // inside the built-in installer. It cannot establish a MIME type for a third-party handler.
+    internal suspend fun probeSplit(input: InputStream): Boolean = ZipInputStream(input).use { zip ->
+        val job = currentCoroutineContext()
+        var remaining = 8 * 1024 * 1024
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        repeat(MAX_PROBE_ENTRIES) {
+            job.ensureActive()
+            val entry = zip.nextEntry ?: return false
+            if (entry.name == "AndroidManifest.xml") return false
+            if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) return true
+            // Bound the decompression nextEntry would otherwise do implicitly.
+            while (remaining > 0) {
+                job.ensureActive()
+                val count = zip.read(buffer, 0, minOf(remaining, buffer.size))
+                if (count < 0) break
+                remaining -= count
             }
-            found
-        }.getOrDefault(false)
+            if (remaining == 0) return false
+        }
+        false
     }
 
     private suspend fun unpackInto(target: String, into: String, onOutput: (String) -> Unit): List<String> {
         onOutput("unpacking ${name(target)}...\n")
-        val unpacked = FileOperations.extract(target, into, onProgress = {}, cancelled = { false })
+        val job = currentCoroutineContext()
+        val unpacked = FileOperations.extract(target, into, onProgress = {}, cancelled = { !job.isActive })
+        job.ensureActive()
         if (unpacked is FileOperations.Outcome.Failed) {
             throw IllegalStateException(unpacked.message)
         }

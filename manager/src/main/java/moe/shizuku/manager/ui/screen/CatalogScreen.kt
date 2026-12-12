@@ -63,12 +63,12 @@ import androidx.compose.ui.unit.dp
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import moe.shizuku.manager.R
-import moe.shizuku.manager.files.PrivilegedFiles
+import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.install.AppInstall
 import moe.shizuku.manager.module.ModuleCatalog
-import moe.shizuku.manager.module.ModuleCatalogException
 import moe.shizuku.manager.module.ModuleRepo
 import moe.shizuku.manager.ui.component.televisionTextInput
 import moe.shizuku.manager.ui.component.PillButton
@@ -76,6 +76,7 @@ import moe.shizuku.manager.ui.component.ScrollToTopButton
 import moe.shizuku.manager.ui.component.PillButtonQuiet
 import moe.shizuku.manager.ui.component.cardOutline
 import moe.shizuku.manager.utils.CustomTabsHelper
+import moe.shizuku.manager.utils.ExternalApkInstaller
 
 /** What a catalog lists. */
 enum class CatalogKind {
@@ -269,7 +270,7 @@ fun CatalogScreen(
     /**
      * Installs the newest apk of [repo], from the release the index carries.
      *
-     * The download is streamed straight into the shell's own directory, the same staging the
+     * By default the download streams straight into the shell's own directory, the same staging the
      * Installer screen uses for a file somebody picked. That is not a detail: `pm` is run by the
      * shell, so a package sitting in this app's own storage is one the shell cannot open - and the
      * installer checks a package by walking its archive before installing it, so the app's own
@@ -277,23 +278,42 @@ fun CatalogScreen(
      * is removed once the install is over, whoever it ends.
      */
     fun installApk(repo: ModuleRepo, url: String) {
+        if (installing != null) return
         installing = repo.fullName
+        installOutcome = null
 
         scope.launch {
-            val name = url.substringAfterLast('/').ifBlank { "${repo.name}.apk" }
+            val name = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+            var cached: ExternalApkInstaller.Snapshot? = null
             var staged: String? = null
 
-            val outcome = runCatching {
-                val path = ModuleCatalog.stream(url) { body -> AppInstall.stage(body, name) }
-                    ?: throw ModuleCatalogException(context.getString(R.string.catalog_install_failed))
-
-                staged = path
-                AppInstall.install(path, AppInstall.Options())
-            }.getOrElse {
-                AppInstall.Outcome.Failed(it.message ?: context.getString(R.string.catalog_install_failed))
+            val outcome = try {
+                if (ShizukuSettings.getUseDefaultPackageHandler()) {
+                    try {
+                        ModuleCatalog.stream(url) { body ->
+                            cached = ExternalApkInstaller.snapshot(context, name, body)
+                        }
+                    } catch (_: ExternalApkInstaller.CacheFailure) {
+                        // Only a local write failure warrants reopening the download for the shell.
+                    }
+                    if (cached?.dispatch() == true) return@launch
+                }
+                // Keep the original suffix when a damaged ZIP has readable local entries
+                // but no central directory. The built-in installer can still extract it.
+                val options = AppInstall.Options()
+                cached?.install(options) ?: run {
+                    ModuleCatalog.stream(url) { staged = AppInstall.stage(it, name) }
+                    AppInstall.install(checkNotNull(staged), options)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppInstall.Outcome.Failed(e.message ?: context.getString(R.string.catalog_install_failed))
+            } finally {
+                cached?.release()
+                AppInstall.removeStaged(staged)
+                installing = null
             }
-
-            staged?.let { path -> runCatching { PrivilegedFiles.delete(path) } }
 
             // What the install said, in its own words: a package the platform refused says why,
             // and that is the whole of what the person needs to know.
@@ -301,7 +321,6 @@ fun CatalogScreen(
                 is AppInstall.Outcome.Done -> context.getString(R.string.catalog_apk_installed, repo.name)
                 is AppInstall.Outcome.Failed -> outcome.message
             }
-            installing = null
         }
     }
 
@@ -520,7 +539,7 @@ fun CatalogScreen(
                             ) {
                                 if (apkUrl != null) {
                                     PillButton(
-                                        enabled = installing != repo.fullName,
+                                        enabled = installing == null,
                                         onClick = { installApk(repo, apkUrl) }
                                     ) {
                                         Icon(

@@ -39,6 +39,8 @@ import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeveloperMode
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.InstallMobile
+import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Link
@@ -356,6 +358,12 @@ fun SettingsScreen(
     var secureQuickTiles by remember { mutableStateOf(ShizukuSettings.getSecureQuickTiles()) }
     var requireGrantAuthentication by remember {
         mutableStateOf(ShizukuSettings.getRequireGrantAuthentication())
+    }
+    var useDefaultPackageHandler by remember {
+        mutableStateOf(ShizukuSettings.getUseDefaultPackageHandler())
+    }
+    var useDefaultHandlerForSplits by remember {
+        mutableStateOf(ShizukuSettings.getUseDefaultHandlerForSplits())
     }
     var adbWithoutDeveloperOptions by remember {
         mutableStateOf(ShizukuSettings.getAdbWithoutDeveloperOptions())
@@ -1105,6 +1113,40 @@ fun SettingsScreen(
                                 requireGrantAuthentication = it
                             }
                         )
+                    }
+                    item {
+                        SegmentedListItem(
+                            centerSlots = true,
+                            leadingContent = { SettingsIcon(Icons.Outlined.InstallMobile) },
+                            headlineContent = { Text(stringResource(R.string.settings_use_default_package_handler)) },
+                            supportingContent = {
+                                Text(stringResource(R.string.settings_use_default_package_handler_summary))
+                            },
+                            switchState = useDefaultPackageHandler,
+                            onSwitchChange = {
+                                ShizukuSettings.setUseDefaultPackageHandler(it)
+                                useDefaultPackageHandler = it
+                            }
+                        )
+                    }
+                    if (useDefaultPackageHandler) {
+                        item {
+                            SegmentedListItem(
+                                centerSlots = true,
+                                leadingContent = { SettingsIcon(Icons.Outlined.Inventory2) },
+                                headlineContent = {
+                                    Text(stringResource(R.string.settings_use_default_handler_for_splits))
+                                },
+                                supportingContent = {
+                                    Text(stringResource(R.string.settings_use_default_handler_for_splits_summary))
+                                },
+                                switchState = useDefaultHandlerForSplits,
+                                onSwitchChange = {
+                                    ShizukuSettings.setUseDefaultHandlerForSplits(it)
+                                    useDefaultHandlerForSplits = it
+                                }
+                            )
+                        }
                     }
                     // Battery optimisation moved onto the permissions page: it answers the
                     // same question as the rest of that page (may this app do its job?)
