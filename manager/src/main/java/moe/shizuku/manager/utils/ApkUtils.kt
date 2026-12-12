@@ -1,17 +1,20 @@
 package moe.shizuku.manager.utils.ApkUtils
 
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import com.reandroid.apk.ApkModule
 import com.reandroid.archive.FileInputSource
 import moe.shizuku.manager.R
 import moe.shizuku.manager.ShizukuApplication
+import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.ktx.registerNotExportedReceiver
 import moe.shizuku.manager.utils.STUB_DEX_ASSET
 import moe.shizuku.manager.utils.renameHiddenCopy
@@ -241,6 +244,36 @@ fun wakeStub(context: Context, stubPackage: String) {
     runCatching {
         context.sendOrderedBroadcast(intent, null, null, null, 0, null, null)
     }
+}
+
+/**
+ * Returns true when Android accepts the implicit [Intent.ACTION_DELETE] request for [pkgName].
+ * Returns false when the platform uninstall API takes over and calls [onFallbackFinished].
+ */
+internal fun Context.requestPackageUninstall(
+    pkgName: String,
+    onFallbackFinished: () -> Unit,
+): Boolean {
+    if (!ShizukuSettings.getUseDefaultPackageHandler()) {
+        uninstallPackage(pkgName) { _, _ -> onFallbackFinished() }
+        return false
+    }
+
+    val intent = Intent(Intent.ACTION_DELETE, Uri.fromParts("package", pkgName, null))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    // Let startActivity resolve the device's preferred handler without a package visibility query.
+    try {
+        startActivity(intent)
+        return true
+    } catch (_: ActivityNotFoundException) {
+        // A device may expose the platform uninstall flow through a different intent action.
+    } catch (_: SecurityException) {
+        // The resolved activity may require a permission to launch.
+    }
+
+    uninstallPackage(pkgName) { _, _ -> onFallbackFinished() }
+    return false
 }
 
 fun Context.uninstallPackage(
