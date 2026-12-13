@@ -26,7 +26,6 @@ import moe.shizuku.manager.start.StartFailureKind
 import moe.shizuku.manager.service.WatchdogGuard
 import moe.shizuku.manager.start.StartStatusReporter
 import moe.shizuku.manager.start.StartMethodGuard
-import moe.shizuku.manager.start.StartTransport
 import moe.shizuku.manager.start.canWriteSecureSettings
 import moe.shizuku.manager.start.needsWriteSecureSettingsFor
 import moe.shizuku.manager.start.startMethodLabelRes
@@ -240,10 +239,14 @@ object ShizukuReceiverStarter {
     /** The part of a start after its method is known. Split out because the root probe can wait. */
     private fun startResolved(
         context: Context,
-        @ShizukuSettings.StartMethod method: Int,
+        @ShizukuSettings.StartMethod requested: Int,
         userInitiated: Boolean,
         lockedStart: Boolean
     ) {
+        // Pin the preference once, before the locked service and the worker paths diverge.
+        val method = if (ShizukuSettings.startsWithoutWifi(requested)) {
+            ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK
+        } else requested
         StartStatusReporter.starting()
 
         // Remember how this launch was started: the status card and the notification
@@ -341,11 +344,7 @@ object ShizukuReceiverStarter {
         // as an intent went ahead, since an unattended start is never refused (issue #79).
         val withoutNetwork = startMethod == ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK
         val wirelessStart = startMethod == ShizukuSettings.StartMethod.WIRELESS || withoutNetwork
-        val needsNetwork = wirelessStart && StartTransport.wifiRequired(
-            EnvironmentUtils.getAdbTcpPort(),
-            ShizukuSettings.getTcpMode(),
-            ShizukuSettings.getForceWirelessDebugging() || withoutNetwork
-        )
+        val needsNetwork = wirelessStart && EnvironmentUtils.isWifiRequired(forceWireless = withoutNetwork)
         if (userInitiated && needsNetwork && !hasWifi && !television) {
             StartStatusReporter.failed(
                 context.getString(R.string.start_failed_wifi_required),
@@ -431,7 +430,8 @@ object ShizukuReceiverStarter {
     fun buildNotification(
         context: Context,
         msg: String? = null,
-        @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod()
+        @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod(),
+        forceNormal: Boolean = false
     ): Notification {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createChannelCompat(
@@ -448,11 +448,14 @@ object ShizukuReceiverStarter {
         val attemptNowIntent = Intent(context, NotifAttemptReceiver::class.java)
             // Keep the retry on the same method the start used.
             .putExtra(AppConstants.EXTRA_START_METHOD, startMethod)
+            .putExtra(AdbStartWorker.KEY_FORCE_NORMAL, forceNormal)
         val attemptNowPendingIntent = PendingIntent.getBroadcast(
             context, 0, attemptNowIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val restoreIntent = Intent(context, NotifRestoreReceiver::class.java)
+            .putExtra(AppConstants.EXTRA_START_METHOD, startMethod)
+            .putExtra(AdbStartWorker.KEY_FORCE_NORMAL, forceNormal)
         val restorePendingIntent = PendingIntent.getBroadcast(
             context, 0, restoreIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -486,7 +489,8 @@ object ShizukuReceiverStarter {
     fun updateNotification(
         context: Context,
         state: WorkerState,
-        @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod()
+        @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod(),
+        forceNormal: Boolean = false
     ) {
         if (state == WorkerState.STOPPED) return
         val msgId = when (state) {
@@ -499,7 +503,7 @@ object ShizukuReceiverStarter {
         }
         val msg = if (msgId != null) context.getString(msgId) else null
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(context, msg, startMethod))
+        nm.notify(NOTIFICATION_ID, buildNotification(context, msg, startMethod, forceNormal))
     }
 
     /**

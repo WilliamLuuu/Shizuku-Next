@@ -765,7 +765,7 @@
     <string name="settings_wait_for_wifi">等待 Wi-Fi</string>
     <string name="settings_wait_for_wifi_summary">Shizuku 自动重启时会等待不按流量计费的 Wi-Fi 连接。</string>
     <string name="settings_force_wireless_debugging">不使用 Wi-Fi 启动（实验性）</string>
-    <string name="settings_force_wireless_debugging_summary">尝试在没有 Wi-Fi 或 USB 调试的情况下启动 Shizuku。在安卓 11 到 16 支持。这也会关闭 Wi-Fi 等候和自动无线调试功能。</string>
+    <string name="settings_force_wireless_debugging_summary">无 Wi-Fi 启动多次连接失败后，回退到普通无线调试。设备拒绝配对或已发送启动命令时停止重试。Android 17 使用传统 ADB 端口。开启时会关闭等待 Wi-Fi 和自动无线调试，之后可重新开启。</string>
     <!-- One wording for every switch that is nothing but a settings write, so they all say the
          same thing about the permission the write needs. -->
     <string name="settings_needs_write_secure_settings">需要 WRITE_SECURE_SETTINGS 权限。先启动一次 Shizuku，它会自行取得该权限，然后再回来。</string>

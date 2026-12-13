@@ -20,6 +20,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
+import androidx.compose.ui.semantics.Role
+import moe.shizuku.manager.start.hasWriteSecureSettings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -182,9 +186,11 @@ fun HomeScreen(bottomPadding: Dp) {
     // Debuggable builds can give adbd root without a root manager. The Root card, the
     // configured Root method and Settings share this availability hint. Root stays selectable.
     val adbRootSupported = remember { AdbRoot.isSupported() }
+    var defaultMethod by remember { mutableStateOf(ShizukuSettings.getStartMethod()) }
+    var noWifi by remember { mutableStateOf(ShizukuSettings.getForceWirelessDebugging()) }
+    val classicFallback by classicPortFallbackState(context)
     var startOnBoot by remember { mutableStateOf(ShizukuSettings.getStartOnBoot(context)) }
     var batteryPrompt by rememberSaveable { mutableStateOf(false) }
-    var defaultMethod by remember { mutableStateOf(ShizukuSettings.getStartMethod()) }
     var nextMethod by rememberSaveable(defaultMethod) { mutableStateOf<Int?>(null) }
     val startMethod = nextMethod ?: defaultMethod
     // Whether the device trusts this app's ADB key. Read from the record rather than asked of
@@ -449,6 +455,9 @@ fun HomeScreen(bottomPadding: Dp) {
     DisposableEffect(Unit) {
         val preferences = ShizukuSettings.getPreferences()
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == ShizukuSettings.Keys.KEY_FORCE_WIRELESS_DEBUGGING) {
+                noWifi = ShizukuSettings.getForceWirelessDebugging()
+            }
             if (key == null || key == ShizukuSettings.Keys.KEY_START_ON_BOOT) {
                 startOnBoot = ShizukuSettings.getStartOnBoot(context)
             }
@@ -835,6 +844,23 @@ fun HomeScreen(bottomPadding: Dp) {
                                             else -> null
                                         }
                                     )
+                                    if (selected && method == StartMethod.WIRELESS) {
+                                        val enabled = noWifi || (classicFallback != null && context.hasWriteSecureSettings())
+                                        Row(
+                                            Modifier.fillMaxWidth().toggleable(noWifi, enabled, Role.Checkbox) {
+                                                setNoWifiStart(it, classicFallback == true)
+                                            }.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Checkbox(noWifi, onCheckedChange = null, enabled = enabled)
+                                            Column {
+                                                Text(stringResource(R.string.settings_force_wireless_debugging))
+                                                if (!enabled) Text(stringResource(R.string.settings_needs_write_secure_settings),
+                                                    style = MaterialTheme.typography.bodySmall)
+                                            }
+                                        }
+                                    }
                                     if (selected) Row(Modifier.align(Alignment.End)) {
                                         if (method == StartMethod.WIRELESS) {
                                             TextButton(onClick = { pairWireless() }) { Text(stringResource(R.string.action_pair)) }
@@ -1118,7 +1144,11 @@ private fun StatusSummaryCard(running: Boolean, canChoose: Boolean, expanded: Bo
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     stringResource(
-                        if (running) R.string.status_running_short else R.string.status_stopped_short
+                        when {
+                            running -> R.string.status_running_short
+                            canChoose -> R.string.status_stopped_short
+                            else -> R.string.wadb_notification_title
+                        }
                     ),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold
@@ -1126,6 +1156,12 @@ private fun StatusSummaryCard(running: Boolean, canChoose: Boolean, expanded: Bo
                 Text(
                     when {
                         running -> stringResource(R.string.home_status_service_active)
+                        // A start with the experiment on can spend two minutes asking before it
+                        // either starts or gives up, and a card that only spins for that long
+                        // reads as stuck.
+                        !canChoose && ShizukuSettings.getRunningStartMethod() == StartMethod.WIRELESS_NO_NETWORK ->
+                            stringResource(R.string.home_wireless_adb_starting_without_wifi)
+                        !canChoose -> stringResource(startMethodLabelRes(ShizukuSettings.getRunningStartMethod()))
                         nextMethod != null -> stringResource(R.string.home_next_start_method, stringResource(startMethodLabelRes(nextMethod)))
                         else -> stringResource(R.string.home_status_service_stopped)
                     },

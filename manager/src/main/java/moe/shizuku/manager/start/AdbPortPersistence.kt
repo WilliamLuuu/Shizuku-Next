@@ -199,7 +199,7 @@ object AdbPortPersistence {
     }
 
     private suspend fun reconcileLocked(context: Context, method: Int) {
-        val withoutNetwork = method == ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK
+        val withoutNetwork = ShizukuSettings.startsWithoutWifi(method)
         val tcpMode = ShizukuSettings.getTcpMode()
 
         if (shouldClearAutoPort(ShizukuSettings.getPersistAdbPortAuto(), withoutNetwork, tcpMode)) {
@@ -217,6 +217,11 @@ object AdbPortPersistence {
             }
             return
         }
+
+        // A normal wireless fallback can succeed with the experiment still selected.
+        // Only a start that used the experiment may establish a new persistent port.
+        // Keep cleanup above this guard so turning the setting off still removes our port.
+        if (ShizukuSettings.getRunningStartMethod() != ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK) return
 
         val wanted = ShizukuSettings.getTcpPort()
         val fallbackDevice = needsClassicPortFallback(context)
