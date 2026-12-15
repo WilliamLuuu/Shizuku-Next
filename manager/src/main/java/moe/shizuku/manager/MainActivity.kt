@@ -14,6 +14,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import moe.shizuku.manager.home.showAccessibilityDialog
 import moe.shizuku.manager.ui.ShizukuApp
 import moe.shizuku.manager.ui.screen.SetupScreen
@@ -21,6 +24,7 @@ import moe.shizuku.manager.ui.theme.ShizukuTheme
 import moe.shizuku.manager.utils.AppLocale
 import moe.shizuku.manager.utils.Diag
 import moe.shizuku.manager.utils.EnvironmentUtils
+import moe.shizuku.manager.utils.ExternalApkInstaller
 
 class MainActivity : FragmentActivity() {
 
@@ -64,6 +68,13 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         AppLocale.reconcile(this)
+        ExternalApkInstaller.setResumed(this, true)
+        lifecycleScope.launch(Dispatchers.IO) { ExternalApkInstaller.pruneStaleHandoffs(applicationContext) }
+    }
+
+    override fun onPause() {
+        ExternalApkInstaller.setResumed(this, false)
+        super.onPause()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
