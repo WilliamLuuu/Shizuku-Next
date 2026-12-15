@@ -10,6 +10,8 @@ import android.provider.Settings
 import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import moe.shizuku.manager.R
@@ -67,48 +69,8 @@ object SettingsHelper {
         launcher: ActivityResultLauncher<Intent>? = null,
         onComplete: ((Boolean) -> Unit)? = null
     ) {
-        val pkg = context.packageName
-        val cmds = listOf(
-            "cmd deviceidle whitelist +$pkg",
-            "dumpsys deviceidle whitelist +$pkg",
-            "cmd appops set $pkg RUN_IN_BACKGROUND allow",
-            "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow",
-            "cmd appops set $pkg REQUEST_IGNORE_BATTERY_OPTIMIZATIONS allow",
-            "cmd appops set $pkg AUTO_START allow"
-        )
-
         CoroutineScope(Dispatchers.IO).launch {
-            var success = false
-
-            if (Shizuku.pingBinder()) {
-                try {
-                    // Shizuku#newProcess is private, reach it through reflection.
-                    val newProcess = Shizuku::class.java.getDeclaredMethod(
-                        "newProcess",
-                        Array<String>::class.java,
-                        Array<String>::class.java,
-                        String::class.java
-                    ).apply { isAccessible = true }
-
-                    for (cmd in cmds) {
-                        val process = newProcess.invoke(null, arrayOf("sh", "-c", cmd), null, null) as? Process
-                        process?.waitFor()
-                    }
-                    success = isIgnoringBatteryOptimizations(context)
-                } catch (e: Throwable) {
-                    Log.w(TAG, "Privileged battery whitelist via Shizuku failed", e)
-                }
-            }
-
-            if (!success && Shell.isAppGrantedRoot() == true) {
-                try {
-                    for (cmd in cmds) Shell.cmd(cmd).exec()
-                    success = isIgnoringBatteryOptimizations(context)
-                } catch (e: Throwable) {
-                    Log.w(TAG, "Privileged battery whitelist via root failed", e)
-                }
-            }
-
+            val success = tryGrantBatteryExemption(context)
             withContext(Dispatchers.Main) {
                 when {
                     success -> onComplete?.invoke(true)
@@ -121,6 +83,58 @@ object SettingsHelper {
                 }
             }
         }
+    }
+
+    internal suspend fun tryGrantBatteryExemption(context: Context): Boolean =
+        withContext(Dispatchers.IO) {
+        val pkg = context.packageName
+        val cmds = listOf(
+            "cmd deviceidle whitelist +$pkg",
+            "dumpsys deviceidle whitelist +$pkg",
+            "cmd appops set $pkg RUN_IN_BACKGROUND allow",
+            "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow",
+            "cmd appops set $pkg REQUEST_IGNORE_BATTERY_OPTIMIZATIONS allow",
+            "cmd appops set $pkg AUTO_START allow"
+        )
+
+        var success = false
+
+        if (Shizuku.pingBinder()) {
+            try {
+                // Shizuku#newProcess is private, reach it through reflection.
+                val newProcess = Shizuku::class.java.getDeclaredMethod(
+                    "newProcess",
+                    Array<String>::class.java,
+                    Array<String>::class.java,
+                    String::class.java
+                ).apply { isAccessible = true }
+
+                for (cmd in cmds) {
+                    currentCoroutineContext().ensureActive()
+                    val process = newProcess.invoke(null, arrayOf("sh", "-c", cmd), null, null) as? Process
+                    process?.waitFor()
+                }
+                success = isIgnoringBatteryOptimizations(context)
+            } catch (e: Throwable) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Privileged battery whitelist via Shizuku failed", e)
+            }
+        }
+
+        if (!success && Shell.isAppGrantedRoot() == true) {
+            try {
+                for (cmd in cmds) {
+                    currentCoroutineContext().ensureActive()
+                    Shell.cmd(cmd).exec()
+                }
+                success = isIgnoringBatteryOptimizations(context)
+            } catch (e: Throwable) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Privileged battery whitelist via root failed", e)
+            }
+        }
+
+        success
     }
 
 }

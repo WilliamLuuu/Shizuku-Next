@@ -16,6 +16,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import moe.shizuku.manager.R
 import moe.shizuku.manager.AppConstants
 import moe.shizuku.manager.ShizukuSettings
@@ -24,7 +26,6 @@ import moe.shizuku.manager.start.StartFailureKind
 import moe.shizuku.manager.service.WatchdogGuard
 import moe.shizuku.manager.start.StartStatusReporter
 import moe.shizuku.manager.start.StartMethodGuard
-import moe.shizuku.manager.start.StartTransport
 import moe.shizuku.manager.start.canWriteSecureSettings
 import moe.shizuku.manager.start.needsWriteSecureSettingsFor
 import moe.shizuku.manager.start.startMethodLabelRes
@@ -50,6 +51,11 @@ object ShizukuReceiverStarter {
 
     /** Root starts probe a shell and may wait for adbd to come back; never on the caller's thread. */
     private val rootScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val probeGeneration = AtomicLong()
+
+    internal fun cancelRootProbe() {
+        probeGeneration.incrementAndGet()
+    }
 
     enum class WorkerState {
         AWAITING_WIFI,
@@ -160,6 +166,7 @@ object ShizukuReceiverStarter {
             StartDecision.START, StartDecision.START_LOCKED -> Unit
         }
         val lockedStart = decision == StartDecision.START_LOCKED
+        val generation = probeGeneration.incrementAndGet()
 
         // A start somebody tapped, or one following a completed pairing, gets past a start in
         // flight and replaces it by cancelling it: queued work is replaced by enqueueing over it,
@@ -207,13 +214,16 @@ object ShizukuReceiverStarter {
         if (!lockedStart && startMethod == ShizukuSettings.StartMethod.ROOT) {
             // Probing root spawns a shell, and a tap or a broadcast reaches this on the main
             // thread. Resolved where the root start itself runs.
+            StartStatusReporter.starting()
             rootScope.launch {
-                startResolved(
-                    context,
-                    StartMethodGuard.resolve(startMethod),
-                    userInitiated,
-                    lockedStart
-                )
+                val resolved = StartMethodGuard.resolve(startMethod)
+                // The shell prompt may outlive a stop or a replacement. Return to the UI
+                // thread before checking ownership and handing the result to the starter.
+                withContext(Dispatchers.Main) {
+                    if (probeGeneration.get() == generation && !ShizukuSettings.getManuallyStopped()) {
+                        startResolved(context, resolved, userInitiated, lockedStart)
+                    }
+                }
             }
             return
         }
@@ -229,10 +239,14 @@ object ShizukuReceiverStarter {
     /** The part of a start after its method is known. Split out because the root probe can wait. */
     private fun startResolved(
         context: Context,
-        @ShizukuSettings.StartMethod method: Int,
+        @ShizukuSettings.StartMethod requested: Int,
         userInitiated: Boolean,
         lockedStart: Boolean
     ) {
+        // Pin the preference once, before the locked service and the worker paths diverge.
+        val method = if (ShizukuSettings.startsWithoutWifi(requested)) {
+            ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK
+        } else requested
         StartStatusReporter.starting()
 
         // Remember how this launch was started: the status card and the notification
@@ -330,11 +344,7 @@ object ShizukuReceiverStarter {
         // as an intent went ahead, since an unattended start is never refused (issue #79).
         val withoutNetwork = startMethod == ShizukuSettings.StartMethod.WIRELESS_NO_NETWORK
         val wirelessStart = startMethod == ShizukuSettings.StartMethod.WIRELESS || withoutNetwork
-        val needsNetwork = wirelessStart && StartTransport.wifiRequired(
-            EnvironmentUtils.getAdbTcpPort(),
-            ShizukuSettings.getTcpMode(),
-            ShizukuSettings.getForceWirelessDebugging() || withoutNetwork
-        )
+        val needsNetwork = wirelessStart && EnvironmentUtils.isWifiRequired(forceWireless = withoutNetwork)
         if (userInitiated && needsNetwork && !hasWifi && !television) {
             StartStatusReporter.failed(
                 context.getString(R.string.start_failed_wifi_required),
@@ -420,7 +430,8 @@ object ShizukuReceiverStarter {
     fun buildNotification(
         context: Context,
         msg: String? = null,
-        @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod()
+        @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod(),
+        forceNormal: Boolean = false
     ): Notification {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createChannelCompat(
@@ -437,11 +448,14 @@ object ShizukuReceiverStarter {
         val attemptNowIntent = Intent(context, NotifAttemptReceiver::class.java)
             // Keep the retry on the same method the start used.
             .putExtra(AppConstants.EXTRA_START_METHOD, startMethod)
+            .putExtra(AdbStartWorker.KEY_FORCE_NORMAL, forceNormal)
         val attemptNowPendingIntent = PendingIntent.getBroadcast(
             context, 0, attemptNowIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val restoreIntent = Intent(context, NotifRestoreReceiver::class.java)
+            .putExtra(AppConstants.EXTRA_START_METHOD, startMethod)
+            .putExtra(AdbStartWorker.KEY_FORCE_NORMAL, forceNormal)
         val restorePendingIntent = PendingIntent.getBroadcast(
             context, 0, restoreIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -475,7 +489,8 @@ object ShizukuReceiverStarter {
     fun updateNotification(
         context: Context,
         state: WorkerState,
-        @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod()
+        @ShizukuSettings.StartMethod startMethod: Int = ShizukuSettings.getStartMethod(),
+        forceNormal: Boolean = false
     ) {
         if (state == WorkerState.STOPPED) return
         val msgId = when (state) {
@@ -488,7 +503,7 @@ object ShizukuReceiverStarter {
         }
         val msg = if (msgId != null) context.getString(msgId) else null
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(context, msg, startMethod))
+        nm.notify(NOTIFICATION_ID, buildNotification(context, msg, startMethod, forceNormal))
     }
 
     /**

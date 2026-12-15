@@ -673,6 +673,11 @@
     <string name="intents_watchdog_on">看门狗开启</string>
     <string name="intents_watchdog_off">看门狗关闭</string>
     <string name="intents_watchdog_toggle">切换看门狗</string>
+    <string name="home_choose_start_method">选择启动方式</string>
+    <string name="home_next_start_method">下次启动：%1$s</string>
+    <string name="home_root_not_detected">尚未检测到 Root 权限</string>
+    <string name="home_set_default_start_method">设为默认</string>
+    <string name="home_start_via_adb_command">ADB 命令启动</string>
     <string name="intents_adb_command">通过电脑启动</string>
     <string name="intents_status_broadcast">状态广播</string>
     <string name="intents_status_broadcast_extra">status extra：1 = 运行中，0 = 未运行</string>
@@ -760,7 +765,7 @@
     <string name="settings_wait_for_wifi">等待 Wi-Fi</string>
     <string name="settings_wait_for_wifi_summary">Shizuku 自动重启时会等待不按流量计费的 Wi-Fi 连接。</string>
     <string name="settings_force_wireless_debugging">不使用 Wi-Fi 启动（实验性）</string>
-    <string name="settings_force_wireless_debugging_summary">尝试在没有 Wi-Fi 或 USB 调试的情况下启动 Shizuku。在安卓 11 到 16 支持。这也会关闭 Wi-Fi 等候和自动无线调试功能。</string>
+    <string name="settings_force_wireless_debugging_summary">无 Wi-Fi 启动多次连接失败后，回退到普通无线调试。设备拒绝配对或已发送启动命令时停止重试。Android 17 使用传统 ADB 端口。开启时会关闭等待 Wi-Fi 和自动无线调试，之后可重新开启。</string>
     <!-- One wording for every switch that is nothing but a settings write, so they all say the
          same thing about the permission the write needs. -->
     <string name="settings_needs_write_secure_settings">需要 WRITE_SECURE_SETTINGS 权限。先启动一次 Shizuku，它会自行取得该权限，然后再回来。</string>
